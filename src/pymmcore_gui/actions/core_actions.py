@@ -91,7 +91,7 @@ def snap_image(action: QCoreAction, checked: bool) -> None:
         # no camera loaded to act on. svc.snap() is synchronous (matches
         # today's blocking Snap UX) and emits svc.frameReady per frame as it
         # arrives, which NDVViewersManager is already listening for.
-        worker_snap_with_lasers(svc)
+        worker_snap_with_lasers(svc, mmc)
         return
 
     if mmc.isSequenceRunning():
@@ -103,11 +103,23 @@ def snap_image(action: QCoreAction, checked: bool) -> None:
         close_selected_lasers()
 
 
-def worker_snap_with_lasers(svc: CameraWorkerService) -> dict[str, np.ndarray]:
+def _mda_is_running(mmc: CMMCorePlus) -> bool:
+    """``mmc.mda.is_running()``, or False (logged) if that check itself fails."""
+    try:
+        return bool(mmc.mda.is_running())
+    except Exception:
+        logger.warning("Could not tell whether an MDA is running.", exc_info=True)
+        return False
+
+
+def worker_snap_with_lasers(
+    svc: CameraWorkerService, mmc: CMMCorePlus
+) -> dict[str, np.ndarray]:
     """``svc.snap()`` with the selected laser(s) open for the exposure.
 
     Used by the toolbar's Snap and CRISPy's snap provider. Decides before any
-    laser write whether *svc* can snap now: while an MDA holds the cameras, or
+    laser write whether *svc* can snap now: while an MDA runs (from the Run
+    click on, ``mmc.mda.is_running()``, or while it holds the cameras), or
     while the service has no pool (spawning, shut down), it refuses exactly as
     ``svc.snap()`` does and no laser output is touched -- mid-run, the selected
     laser is the run's own channel, and closing it would leave it off for the
@@ -123,17 +135,19 @@ def worker_snap_with_lasers(svc: CameraWorkerService) -> dict[str, np.ndarray]:
     )
 
     state = svc.state
-    if state is CameraWorkerServiceState.MDA:
-        # Same checks, same order and same error as CameraWorkerService.snap.
-        # Raised here rather than by calling svc.snap(): if the MDA ended in
-        # between, that call would snap with the lasers off.
-        svc.check_workers_alive()
-        raise RuntimeError("Cannot Snap while an MDA is running.")
     if state in (
         CameraWorkerServiceState.SPAWNING,
         CameraWorkerServiceState.INACTIVE,
     ):
         return svc.snap()  # refuses: no pool to snap with
+    # The service turns MDA only at the run's first event; the runner already
+    # runs during setup_sequence, while the service is still IDLE (or LIVE).
+    if state is CameraWorkerServiceState.MDA or _mda_is_running(mmc):
+        # Same checks, same order and same error as CameraWorkerService.snap.
+        # Raised here rather than by calling svc.snap(): if the MDA ended in
+        # between, that call would snap with the lasers off.
+        svc.check_workers_alive()
+        raise RuntimeError("Cannot Snap while an MDA is running.")
     if state is CameraWorkerServiceState.LIVE:
         # svc.snap() stops Live and the close below ends this exposure, as
         # before; the Live-ended listener must not close the lasers again
@@ -324,6 +338,14 @@ class _LiveLaserGuard(QObject):
         state = self._service.state if self._service is not None else None
         if state is CameraWorkerServiceState.LIVE:
             return  # Live was started again; its lasers stay on
+        if state is CameraWorkerServiceState.INACTIVE:
+            # Only shutdown() at app exit gets here with the flag set (a
+            # config reload clears it first). shutdown_mmcore closed the
+            # lasers while the hub was loaded and has unloaded the devices
+            # since (or is unloading them): send nothing now.
+            _live_lasers_open = False
+            logger.info("Live ended at shutdown; the lasers were closed then.")
+            return
         if state is CameraWorkerServiceState.MDA or self._mmc.mda.is_running():
             # The MDA stopped Live after its channel preset routed the BNCs:
             # closing now would darken the first volume.

@@ -62,8 +62,8 @@ def snap_for_crispy(mmc: CMMCorePlus) -> dict[str, np.ndarray]:
     svc = CameraWorkerService.get_active()
     if svc is not None:
         # Camera-1/Camera-2 live in worker processes; svc.snap() stops Live.
-        # Refused before any laser write while an MDA holds the cameras.
-        return worker_snap_with_lasers(svc)
+        # Refused before any laser write while an MDA runs.
+        return worker_snap_with_lasers(svc, mmc)
     if mmc.isSequenceRunning():
         mmc.stopSequenceAcquisition()
     open_selected_lasers()

@@ -142,6 +142,23 @@ def _refusal(svc: CameraWorkerService) -> tuple[type[BaseException], str]:
     return info.type, str(info.value)
 
 
+def _mda_refusal(svc: CameraWorkerService) -> tuple[type[BaseException], str]:
+    """What the real service raises for a Snap while it holds an MDA."""
+    state = svc._state
+    svc._state = State.MDA
+    try:
+        return _refusal(svc)
+    finally:
+        svc._state = state
+
+
+def _snap_action(mmc: MagicMock) -> QCoreAction:
+    """A Snap action stand-in whose core is *mmc*."""
+    action = MagicMock()
+    action.mmc = mmc
+    return cast("QCoreAction", action)
+
+
 # ----------------------------------------------------------------- Snap
 
 
@@ -192,18 +209,73 @@ def test_snap_during_mda_checks_workers_first(
     assert calls == ["check"]  # like CameraWorkerService.snap, no laser
 
 
+@pytest.mark.parametrize("state", [State.IDLE, State.LIVE])
+def test_snap_after_the_run_click_touches_no_laser(
+    calls: list[str],
+    active: Callable[[object], None],
+    real_service: Any,
+    mmc: MagicMock,
+    state: CameraWorkerServiceState,
+) -> None:
+    # The runner runs from the Run click; the service turns MDA only at the
+    # first event, so during setup_sequence it is still IDLE (or LIVE).
+    expected = _mda_refusal(real_service)
+    real_service._state = state
+    mmc.mda.is_running.return_value = True
+    active(real_service)
+    with pytest.raises(expected[0]) as info:
+        core_actions.snap_image(_snap_action(mmc), False)
+    assert str(info.value) == expected[1] == "Cannot Snap while an MDA is running."
+    assert calls == []
+
+
+def test_crispy_snap_after_the_run_click_touches_no_laser(
+    calls: list[str],
+    active: Callable[[object], None],
+    real_service: Any,
+    mmc: MagicMock,
+) -> None:
+    expected = _mda_refusal(real_service)
+    real_service._state = State.IDLE
+    mmc.mda.is_running.return_value = True
+    active(real_service)
+    with pytest.raises(expected[0]) as info:
+        snap_for_crispy(mmc)
+    assert str(info.value) == expected[1]
+    assert calls == []
+
+
+def test_a_failing_mda_check_does_not_block_snap(
+    calls: list[str],
+    active: Callable[[object], None],
+    mmc: MagicMock,
+    qapp: QApplication,
+) -> None:
+    mmc.mda.is_running.side_effect = RuntimeError("runner gone")
+    active(FakeService(calls))
+    core_actions.snap_image(_snap_action(mmc), False)
+    assert calls == ["open", "snap", "close"]
+
+    calls.clear()
+    assert list(snap_for_crispy(mmc)) == ["Camera-1"]
+    assert calls == ["open", "snap", "close"]
+
+
 def test_idle_snap_opens_snaps_closes(
-    calls: list[str], active: Callable[[object], None], qapp: QApplication
+    calls: list[str],
+    active: Callable[[object], None],
+    mmc: MagicMock,
+    qapp: QApplication,
 ) -> None:
     svc = FakeService(calls)
     active(svc)
-    core_actions.snap_image(cast("QCoreAction", MagicMock()), False)
+    core_actions.snap_image(_snap_action(mmc), False)
     assert calls == ["open", "snap", "close"]
 
     calls.clear()
     svc.snap_error = RuntimeError("worker timed out")
     with pytest.raises(RuntimeError, match="worker timed out"):
-        core_actions.snap_image(cast("QCoreAction", MagicMock()), False)
+        core_actions.snap_image(_snap_action(mmc), False)
     assert calls == ["open", "snap", "close"]
 
 
@@ -270,6 +342,46 @@ def test_toolbar_stop_closes_exactly_once(
     assert calls == ["open", "start", "stop", "close_all"]
 
 
+def test_restarted_live_keeps_its_lasers(
+    calls: list[str],
+    live_action: QCoreAction,
+    active: Callable[[object], None],
+    mmc: MagicMock,
+    qtbot: QtBot,
+) -> None:
+    svc = FakeService(calls)
+    active(svc)
+    _reload(mmc)
+    core_actions.toggle_live(live_action, True)
+    # The camera crop toggled during Live: stop and start in one GUI call, so
+    # the queued Live-ended slot runs while Live is on again.
+    svc.stop_live()
+    svc.start_live()
+    qtbot.wait(20)
+    assert calls == ["open", "start", "stop", "start"]
+    assert core_actions._live_lasers_open is True
+
+
+def test_live_ended_by_shutdown_sends_nothing(
+    calls: list[str],
+    live_action: QCoreAction,
+    active: Callable[[object], None],
+    mmc: MagicMock,
+    qtbot: QtBot,
+) -> None:
+    svc = FakeService(calls)
+    active(svc)
+    _reload(mmc)
+    core_actions.toggle_live(live_action, True)
+    # App exit: shutdown() stopped Live, shutdown_mmcore closed the lasers and
+    # unloaded the devices before the queued Live-ended slot runs.
+    svc.state = State.INACTIVE
+    _emit_from_thread(svc.liveStateChanged, False)
+    qtbot.wait(20)
+    assert calls == ["open", "start"]
+    assert core_actions._live_lasers_open is False
+
+
 def test_mda_takeover_leaves_the_lasers_alone(
     calls: list[str],
     live_action: QCoreAction,
@@ -317,7 +429,7 @@ def test_snap_from_live_hands_the_lasers_to_the_snap(
     active(svc)
     _reload(mmc)
     core_actions.toggle_live(live_action, True)
-    core_actions.snap_image(cast("QCoreAction", MagicMock()), False)
+    core_actions.snap_image(_snap_action(mmc), False)
     svc.state = State.IDLE  # the Snap stopped Live
     _emit_from_thread(svc.liveStateChanged, False)
     qtbot.wait(20)
