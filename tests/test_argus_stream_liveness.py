@@ -124,14 +124,19 @@ def test_a_failure_opening_the_session_ends_the_run_as_an_error(
 
 
 @pytest.mark.parametrize(
-    ("direct", "tunnel", "setting"),
+    ("direct", "tunnel", "setting", "says"),
     [
-        ("137.216.250.14:5556", "tcp://127.0.0.1:1", "direct_endpoint"),
-        ("", "tcp://127.0.0.1:70000", "local_port"),
+        (
+            "137.216.250.14:5556",
+            "tcp://127.0.0.1:1",
+            "direct_endpoint",
+            "not tcp://host:port",
+        ),
+        ("", "tcp://127.0.0.1:70000", "local_port", "port 70000 is not in 1-65535"),
     ],
 )
 def test_a_malformed_endpoint_names_its_setting(
-    direct: str, tunnel: str, setting: str
+    direct: str, tunnel: str, setting: str, says: str
 ) -> None:
     """Before: a raw "ZMQError: Invalid argument", and the thread died."""
     states: list[tuple[StreamState, str]] = []
@@ -140,13 +145,139 @@ def test_a_malformed_endpoint_names_its_setting(
     worker.join(timeout=5)
     assert not worker.is_alive()
     assert f"ArgusStreamSettingsV1.{setting}" in worker.error
-    assert "tcp://host:port" in worker.error
+    assert says in worker.error
     assert "ZMQError" not in worker.error
     assert [s for s, _d in states] == [StreamState.CONNECTING, StreamState.ERROR]
     assert setting in states[-1][1] and "local save continues" in states[-1][1]
     assert worker.paused.is_set()
     assert worker.submit(_volume()) == -1
     assert worker._to_send.qsize() == 0
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        "tcp://137.216.250.14:5556",
+        "tcp://argus.example:5556",
+        "tcp://[::1]:5556",
+        # zmq's "source;destination" form (a PC with two NICs) and a
+        # zero-padded port: zmq connects and delivers on both.
+        "tcp://127.0.0.1:0;127.0.0.1:5556",
+        "tcp://lo:0;127.0.0.1:5556",
+        "tcp://127.0.0.1:005556",
+    ],
+)
+def test_every_endpoint_form_zmq_delivers_on_passes_the_check(endpoint: str) -> None:
+    session_mod._check_endpoint(endpoint, "direct_endpoint")
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "says"),
+    [
+        ("137.216.250.14:5556", "not tcp://host:port"),
+        ("TCP://127.0.0.1:5556", "not tcp://host:port"),
+        ("tcp://127.0.0.1:5556 ", "not tcp://host:port"),
+        ("tcp://127.0.0.1:5556/", "not tcp://host:port"),
+        ("tcp://127.0.0.1", "not tcp://host:port"),
+        ("tcp://127.0.0.1:5556;", "not tcp://host:port"),
+        ("tcp://127.0.0.1:0", "port 0 is not in 1-65535"),
+        ("tcp://127.0.0.1:0;127.0.0.1:70000", "port 70000 is not in 1-65535"),
+    ],
+)
+def test_a_malformed_endpoint_is_rejected_with_its_fault(
+    endpoint: str, says: str
+) -> None:
+    with pytest.raises(ValueError, match="ArgusStreamSettingsV1.direct_endpoint") as e:
+        session_mod._check_endpoint(endpoint, "direct_endpoint")
+    assert says in str(e.value)
+
+
+def test_a_sender_thread_that_cannot_start_stops_the_run_streaming(
+    fake: _FakeReceiver,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Before: the slot logged the error, but frameReady kept queueing every
+    volume of the run for a sender that never existed."""
+
+    def no_thread(self: _RunWorker) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(_RunWorker, "start", no_thread)
+    session = _links_session(fake.port, links=1)
+    states: list[tuple[StreamState, str]] = []
+    session._on_state_changed = lambda s, d: states.append((s, d))
+    seq = _timelapse(3)
+    with caplog.at_level(logging.ERROR, logger=_SESSION_LOGGER):
+        session.sequenceStarted(seq, {})  # pyright: ignore[reportArgumentType]
+    assert any("can't start new thread" in r.getMessage() for r in caplog.records)
+    worker = session._all_workers[0]
+    assert worker.ident is None
+    assert [s for s, _d in states][-1:] == [StreamState.ERROR]
+    assert "can't start new thread" in states[-1][1]
+    assert worker.paused.is_set()
+    for event in seq:  # the acquisition goes on
+        session.frameReady(_plane(), event, {})  # pyright: ignore[reportArgumentType]
+    assert worker._to_send.qsize() == 0
+    session.sequenceFinished(seq)
+    session.shutdown(timeout=1)
+
+
+def test_a_volume_queued_as_the_sender_ends_is_released(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The thread ends between submit()'s check and its queue append."""
+    states: list[tuple[StreamState, str]] = []
+    worker = _worker(states, ["tcp://127.0.0.1:1"])
+    worker.run = lambda: None  # type: ignore[method-assign]
+    worker.start()
+    worker.join(timeout=5)
+    alive = iter([True])  # alive at the check, ended after the append
+    monkeypatch.setattr(worker, "is_alive", lambda: next(alive, False))
+    assert worker.submit(_volume()) == 0
+    assert worker._to_send.qsize() == 0  # before: left in the queue for good
+
+
+def test_a_refusal_releases_what_was_queued_before_it() -> None:
+    states: list[tuple[StreamState, str]] = []
+    worker = _worker(states, ["tcp://127.0.0.1:1"])
+    worker.run = lambda: None  # type: ignore[method-assign]
+    worker.start()
+    worker.join(timeout=5)
+    worker._to_send.put((0, {}, b"queued before the sender ended"))  # pyright: ignore[reportArgumentType]
+    assert worker.submit(_volume()) == -1
+    assert worker._to_send.qsize() == 0
+
+
+def test_volumes_for_a_paused_run_never_reach_argus_nor_pile_up(
+    fake: _FakeReceiver,
+) -> None:
+    """A run paused at the hard cap drops later volumes, as it always did.
+
+    Before the liveness changes submit() queued them and the sender's intake
+    threw them away while paused; now submit() drops them itself. Either
+    way none reaches Argus and none stays in memory.
+    """
+    fake.auto_ack = False  # Argus confirms nothing: the run pauses
+    session = _links_session(fake.port, links=1, buffer_hard_cap_mb=1)
+    seq = _timelapse(3)
+    session.sequenceStarted(seq, {})  # pyright: ignore[reportArgumentType]
+    big = np.zeros((1024, 1024), dtype="uint16")  # 2 MiB > the 1 MiB cap
+    session.frameReady(big, next(iter(seq)), {})  # pyright: ignore[reportArgumentType]
+    assert _wait(lambda: bool(_of(fake, MSG_SESSION_END)))
+    assert _of(fake, MSG_SESSION_END)[0] == {"reason": "paused"}
+    worker = session._all_workers[0]
+    # Paused, but neither failed nor ended: it is still retrying SESSION_END.
+    assert worker.paused.is_set() and not worker.error and worker.is_alive()
+    frames = len(_of(fake, MSG_FRAME))
+    for t in (1, 2):
+        worker.submit(_volume(t))
+    assert _wait(lambda: worker._to_send.qsize() == 0)
+    time.sleep(0.3)  # more than one pass of the sender's loop
+    assert len(_of(fake, MSG_FRAME)) == frames
+    assert {h["reason"] for h in _of(fake, MSG_SESSION_END)} == {"paused"}
+    session.sequenceFinished(seq)
+    session.shutdown(timeout=1)
 
 
 def test_volumes_for_a_sender_that_ended_are_refused_and_logged_once(
@@ -255,6 +386,48 @@ def test_a_healthy_run_is_never_ended_by_the_fallback(
     session.sequenceFinished(seq)
     assert _wait(lambda: bool(_of(fake, MSG_SESSION_END)))
     assert _of(fake, MSG_SESSION_END) == [{"reason": "complete"}]
+    session.shutdown(timeout=1)
+
+
+@pytest.mark.parametrize(
+    ("quiet", "signal", "reason"),
+    [
+        (RunState.WAITING, "sequenceCanceled", "client_abort"),  # in an interval
+        (RunState.PAUSED, "sequenceCanceled", "client_abort"),  # after a pause
+        (RunState.WAITING, "sequenceFinished", "complete"),  # a slow teardown
+    ],
+)
+def test_an_end_signal_long_after_the_last_plane_ends_the_run_normally(
+    fake: _FakeReceiver,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    quiet: RunState,
+    signal: str,
+    reason: str,
+) -> None:
+    """Before: the fallback timed its period from the last plane alone, so
+    once that was older than the period it fired as soon as the runner left
+    the running states. A cancel sets FINISHING at once and its signal comes
+    only after the engine's teardown, so it lost that race."""
+    monkeypatch.setattr(session_mod, "_NO_END_SIGNAL_S", 0.6)
+    monkeypatch.setattr(session_mod, "_POLL_TIMEOUT_MS", 20)  # look often
+    caplog.set_level(logging.WARNING, logger=_SESSION_LOGGER)
+    session, core = _runner_session(fake.port)
+    seq = _timelapse(3)
+    session.sequenceStarted(seq, {})  # pyright: ignore[reportArgumentType]
+    session.frameReady(_plane(), next(iter(seq)), {})  # pyright: ignore[reportArgumentType]
+    assert _wait(lambda: len(_of(fake, MSG_FRAME)) == 1)
+    core.set_state(quiet)
+    time.sleep(1.2)  # two fallback periods with no plane
+    core.set_state(RunState.FINISHING)  # the runner tears down
+    time.sleep(0.2)  # many sender passes, but less than one period
+    getattr(session, signal)(seq)
+    assert _wait(lambda: bool(_of(fake, MSG_SESSION_END)))
+    worker = session._all_workers[0]
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert _of(fake, MSG_SESSION_END) == [{"reason": reason}]
+    assert not [r for r in caplog.records if "without an end-of-run" in r.getMessage()]
     session.shutdown(timeout=1)
 
 

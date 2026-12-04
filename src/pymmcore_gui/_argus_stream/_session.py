@@ -189,16 +189,20 @@ _LINKS_DOWN_ALARM_S = 15.0
 # earlier frameReady slot raising skips ours (psygnal stops the emit loop).
 _NO_FRAMES_ALARM_S = 120.0
 # A run whose runner never emitted sequenceFinished/sequenceCanceled (an error
-# in its teardown) is ended by its sender once no plane has come for this long
-# and the MDA is no longer running; before, its session and Argus's live lease
-# stayed open until the next run started. A paused MDA or a long interval
-# between timepoints still counts as running, so neither ends it.
+# in its teardown) is ended by its sender once the MDA has been seen stopped
+# for this long with no plane coming; before, its session and Argus's live
+# lease stayed open until the next run started. A paused MDA or a long
+# interval between timepoints still counts as running, so neither ends it,
+# and a cancel or a teardown gets this long to send its own signal.
 _NO_END_SIGNAL_S = 60.0
 _NO_END_SIGNAL_DETAIL = "no end-of-run signal"
 _STALL_LABEL_STEP_S = 10
 # What a ZMQ endpoint has to look like here (zmq's own error just says
-# "Invalid argument"); the host may be a name, an IPv4 or a bracketed IPv6.
-_ENDPOINT_RE = re.compile(r"tcp://(\[[0-9A-Fa-f:.]+\]|[^\s:/\[\]]+):(\d{1,5})")
+# "Invalid argument"); the host may be a name, an IPv4 or a bracketed IPv6,
+# optionally after zmq's "source;" address.
+_ENDPOINT_RE = re.compile(
+    r"tcp://(?:[^\s;/]+:\d+;)?(\[[0-9A-Fa-f:.]+\]|[^\s:;/\[\]]+):(\d+)"
+)
 _HOST = socket.gethostname()
 _DTYPE_BY_BYTES_PER_PIXEL = {1: "uint8", 2: "uint16", 4: "uint32"}
 
@@ -546,10 +550,15 @@ def hard_cap_bytes(setting_mb: int) -> int:
 def _check_endpoint(endpoint: str, setting: str) -> None:
     """Raise a ValueError naming ``setting`` unless ``endpoint`` is tcp://host:port."""
     match = _ENDPOINT_RE.fullmatch(endpoint)
-    if match is None or not 0 < int(match.group(2)) < 65536:
+    if match is None:
         raise ValueError(
             f"ArgusStreamSettingsV1.{setting} gives the endpoint {endpoint!r}, "
             "which is not tcp://host:port (for example tcp://137.216.250.14:5556)"
+        )
+    if not 0 < int(match.group(2)) < 65536:
+        raise ValueError(
+            f"ArgusStreamSettingsV1.{setting} gives the endpoint {endpoint!r}, "
+            f"whose port {match.group(2)} is not in 1-65535"
         )
 
 
@@ -707,9 +716,9 @@ class _RunWorker(threading.Thread):
         self._next_frame_index = 0
         self._finish_event = threading.Event()
         self._abort_event = threading.Event()
-        self._finish_reason: SessionEndReason = REASON_COMPLETE
-        # Sent as SESSION_END's "detail" when set (see finish()).
-        self._finish_detail = ""
+        # SESSION_END's reason and its "detail" (sent when set; see finish()),
+        # in one attribute: finish() runs on more than one thread.
+        self._finish: tuple[SessionEndReason, str] = (REASON_COMPLETE, "")
         # Whether submit() has logged that it refuses volumes (once per run).
         self._refusing = False
 
@@ -750,7 +759,7 @@ class _RunWorker(threading.Thread):
             header["nz"] = volume.nz
         payload = volume.array.tobytes()
         self._to_send.put((frame_index, header, payload))
-        if self.paused.is_set():
+        if self.paused.is_set() or (self.ident is not None and not self.is_alive()):
             # The sender stopped while this was being queued, after it had
             # emptied the queue: empty it again.
             self._drop_queued()
@@ -766,6 +775,7 @@ class _RunWorker(threading.Thread):
                 "volumes are dropped, not queued. The local save is unaffected.",
                 self.error or ("paused" if self.is_alive() else "thread ended"),
             )
+        self._drop_queued()  # and what slipped in before it stopped
 
     def _drop_queued(self) -> None:
         """Release every volume still waiting in the send queue."""
@@ -783,8 +793,7 @@ class _RunWorker(threading.Thread):
         ``detail``, if given, goes with SESSION_END as the reason in words.
         """
         if not self.paused.is_set():
-            self._finish_reason = reason
-            self._finish_detail = detail
+            self._finish = (reason, detail)
         self._finish_event.set()
 
     def abort(self) -> None:
@@ -930,10 +939,12 @@ class _RunWorker(threading.Thread):
         alarm_since: float | None = None
         heartbeat_at = float("-inf")
         log_sent_at = float("-inf")
-        # planes_seen when this loop last looked, and when it last grew (the
-        # no-end-of-run-signal fallback's clock, see _NO_END_SIGNAL_S).
+        # planes_seen when this loop last looked, when it last grew, and since
+        # when the MDA has been seen stopped without a break (the
+        # no-end-of-run-signal fallback's clocks, see _NO_END_SIGNAL_S).
         planes_looked = 0
         plane_at = started_at
+        stopped_at: float | None = None
 
         def up_links() -> list[_Link]:
             return [link for link in links if link.up]
@@ -1084,8 +1095,7 @@ class _RunWorker(threading.Thread):
         def pause(total: int, why: str, status: str = "") -> None:
             nonlocal unacked_bytes
             self.paused.set()
-            self._finish_reason = REASON_PAUSED
-            self._finish_detail = ""
+            self._finish = (REASON_PAUSED, "")
             self._finish_event.set()
             unacked.clear()
             pending.clear()
@@ -1251,18 +1261,29 @@ class _RunWorker(threading.Thread):
                         logger.info("Argus link %d up (%s)", link.index, link.endpoint)
 
                 # The run is over but no end-of-run signal came: end it here
-                # (see _NO_END_SIGNAL_S). Never before its first plane.
+                # (see _NO_END_SIGNAL_S). Never before its first plane, and
+                # only once the MDA has stayed stopped, with no plane, for the
+                # whole period: a cancel or teardown sends its signal sooner.
                 if self.planes_seen != planes_looked:
                     planes_looked, plane_at = self.planes_seen, now
                 if (
                     planes_looked
                     and not self._finish_event.is_set()
-                    and now - plane_at >= _NO_END_SIGNAL_S
                     and not self._mda_running()
                 ):
+                    if stopped_at is None:
+                        stopped_at = now
+                else:
+                    stopped_at = None
+                if (
+                    stopped_at is not None
+                    and now - max(plane_at, stopped_at) >= _NO_END_SIGNAL_S
+                ):
                     logger.warning(
-                        "Argus stream: the MDA stopped %.0f s after this run's "
-                        "last plane without an end-of-run signal; ending the run",
+                        "Argus stream: the MDA has been stopped for %.0f s (%.0f s "
+                        "after this run's last plane) without an end-of-run "
+                        "signal; ending the run",
+                        now - stopped_at,
                         now - plane_at,
                     )
                     self.finish(REASON_CLIENT_ABORT, _NO_END_SIGNAL_DETAIL)
@@ -1280,9 +1301,10 @@ class _RunWorker(threading.Thread):
                         break
                     if due:
                         flush_log(force=True)
-                        end_header: dict[str, Any] = {"reason": self._finish_reason}
-                        if self._finish_detail:
-                            end_header["detail"] = self._finish_detail
+                        end_reason, end_detail = self._finish
+                        end_header: dict[str, Any] = {"reason": end_reason}
+                        if end_detail:
+                            end_header["detail"] = end_detail
                         carrier = send(pack_message(MSG_SESSION_END, sid, end_header))
                         if carrier is not None:
                             end_link, end_sent_at = carrier, now
@@ -1684,7 +1706,14 @@ class ArgusStreamSession:
         owner.append(self._worker)
         self._all_workers = [w for w in self._all_workers if w.is_alive()]
         self._all_workers.append(self._worker)
-        self._worker.start()
+        try:
+            self._worker.start()
+        except Exception as exc:
+            # No thread will drain this run's queue: stop the acquisition side
+            # queueing for it, and say so (the slot wrapper logs the error).
+            self._worker.paused.set()
+            on_state(StreamState.ERROR, _failed_label(f"{type(exc).__name__}: {exc}"))
+            raise
 
     def _submit_if_complete(
         self, frame: np.ndarray, event: useq.MDAEvent, meta: FrameMetaV1
