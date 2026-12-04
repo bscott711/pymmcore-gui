@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 from unittest.mock import patch
 
@@ -6,7 +7,11 @@ import pytest
 from pydantic_settings import BaseSettings
 
 from pymmcore_gui import _settings
-from pymmcore_gui._settings import MMGuiUserPrefsSource, SettingsV1
+from pymmcore_gui._settings import (
+    MMGuiUserPrefsSource,
+    SettingsV1,
+    SliceCalibrationV1,
+)
 
 
 def test_settings() -> None:
@@ -66,6 +71,89 @@ def test_user_settings(tmp_path: Path) -> None:
         with patch("pymmcore_gui._settings.TESTING", False):
             _settings.reset_to_defaults()
         assert not fake_settings.exists()
+
+
+def test_slice_calibration_defaults_and_roundtrip() -> None:
+    s = SettingsV1()
+    cal = s.galvo.slice_calibration
+    assert cal.slope_um_per_deg == 100.0
+    assert cal.method == "nominal, never measured"
+    assert cal.uncertainty_um_per_deg is None
+    assert (cal.measured_at, cal.sample, cal.raw_data_path) == ("", "", "")
+    # the nominal record is the default, so nothing of it is written out
+    assert "slice_calibration" not in json.loads(
+        s.model_dump_json(exclude_defaults=True)
+    )
+
+    cal.slope_um_per_deg = 90.73
+    cal.uncertainty_um_per_deg = 0.4
+    cal.measured_at = "2026-12-01T10:00:00+00:00"
+    cal.method = "bead stack"
+    s2 = SettingsV1.model_validate_json(s.model_dump_json(exclude_defaults=True))
+    assert s2.galvo.slice_calibration == cal
+    assert s2.galvo.live_offset_deg == -0.26
+
+
+def test_slice_calibration_bad_entry_degrades_gracefully() -> None:
+    data = {
+        "galvo": {
+            "slice_calibration": {"slope_um_per_deg": "banana", "method": "bead stack"}
+        }
+    }
+    with pytest.warns(RuntimeWarning, match="Could not validate key"):
+        cleaned = _settings._good_data_only(SettingsV1, data)
+    # the slope is gone, so its provenance goes too: the complete nominal record
+    with pytest.warns(RuntimeWarning, match="no slope but has provenance"):
+        s = SettingsV1.model_validate(cleaned)
+    assert s.galvo.slice_calibration == SliceCalibrationV1()
+    assert s.galvo.slice_calibration.method == "nominal, never measured"
+
+
+def _no_settings_env() -> dict[str, str]:
+    """The environment without variables that would override the file."""
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith("PMM_") and k != "MMGUI_NO_SETTINGS"
+    }
+
+
+@pytest.mark.parametrize("value", ["null", "5", "[]", '"x"'])
+@pytest.mark.parametrize("section", ["galvo", "slice_calibration"])
+def test_a_section_that_is_not_an_object_keeps_its_defaults(
+    tmp_path: Path, section: str, value: str
+) -> None:
+    """``"galvo": null`` (or a number, list, string) must not stop the app."""
+    fake_settings = tmp_path / "settings.json"
+    if section == "galvo":
+        text = (
+            f'{{"galvo": {value}, "auto_load_last_config": true, '
+            '"window": {"mda_viewer_keep_runs": 5}}'
+        )
+    else:
+        text = (
+            f'{{"galvo": {{"live_offset_deg": -0.3, "slice_calibration": {value}}}, '
+            '"auto_load_last_config": true}'
+        )
+    fake_settings.write_text(text)
+    with patch.object(_settings, "SETTINGS_FILE_NAME", fake_settings):
+        with pytest.warns(RuntimeWarning, match=f"key '{section}'") as record:
+            loaded = SettingsV1.model_validate(MMGuiUserPrefsSource(SettingsV1)())
+        assert len(record) == 1
+        with (
+            patch.object(_settings, "TESTING", False),
+            patch.dict(os.environ, _no_settings_env(), clear=True),
+            pytest.warns(RuntimeWarning, match=f"key '{section}'"),
+        ):
+            started = SettingsV1()  # the app's own startup path
+    for s in (loaded, started):
+        assert s.galvo.slice_calibration == SliceCalibrationV1()
+        assert s.auto_load_last_config is True
+        if section == "galvo":
+            assert s.galvo.live_offset_deg == -0.26
+            assert s.window.mda_viewer_keep_runs == 5
+        else:
+            assert s.galvo.live_offset_deg == -0.3
 
 
 def test_focus_offset_settings_roundtrip() -> None:

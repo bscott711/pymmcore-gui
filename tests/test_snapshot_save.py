@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 from datetime import datetime
 from typing import TYPE_CHECKING
+from unittest.mock import MagicMock
 
 import numpy as np
 import tifffile
@@ -14,8 +15,11 @@ from pymmcore_gui._snapshot_save import LatestFrame, collect_scope_state, save_f
 if TYPE_CHECKING:
     from pathlib import Path
 
+    import pytest
     from pymmcore_plus import CMMCorePlus
     from pytestqt.qtbot import QtBot
+
+    from pymmcore_gui._settings import Settings
 
 
 def _frame(label: str, value: int) -> LatestFrame:
@@ -63,6 +67,29 @@ def test_collect_scope_state_tolerates_missing_devices(mmcore: CMMCorePlus) -> N
     assert state["crisp_state"] is None
     assert state["exposure_ms"] == mmcore.getExposure()
     assert state["focus_device"] == mmcore.getFocusDevice()
+
+
+def test_scope_state_records_the_slice_slope(settings: Settings) -> None:
+    core = MagicMock()
+    core.getLoadedDevices.return_value = ()
+    assert collect_scope_state(core)["galvo_slice_slope_um_per_deg"] == 100.0
+
+    settings.galvo.slice_calibration.slope_um_per_deg = 90.73
+    assert collect_scope_state(core)["galvo_slice_slope_um_per_deg"] == 90.73
+
+
+def test_scope_state_survives_a_failing_slope_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from pymmcore_gui.asi_z_stack import slice_calibration
+
+    def _boom() -> float:
+        raise RuntimeError("settings unreadable")
+
+    monkeypatch.setattr(slice_calibration, "slice_slope_um_per_deg", _boom)
+    core = MagicMock()
+    core.getLoadedDevices.return_value = ()
+    assert collect_scope_state(core)["galvo_slice_slope_um_per_deg"] is None
 
 
 def test_latest_frames_keeps_newest_snap(mmcore: CMMCorePlus, qtbot: QtBot) -> None:

@@ -7,7 +7,7 @@ import useq
 
 from pymmcore_gui.asi_z_stack.z_scan import compute_galvo_scan
 
-SLOPE = 100.0  # um per deg, HardwareConstants default
+SLOPE = 80.0  # um per deg, an arbitrary test slope (the function has no default)
 
 
 def test_range_around_is_centered_on_focus() -> None:

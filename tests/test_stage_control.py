@@ -9,7 +9,7 @@ import pytest
 import useq
 from pymmcore_plus import CMMCorePlus, DeviceType
 
-from pymmcore_gui.asi_z_stack.common import HardwareConstants
+from pymmcore_gui._settings import NOMINAL_SLICE_SLOPE_UM_PER_DEG
 from pymmcore_gui.widgets._galvo_control import OFFSET_PROP, GalvoControlWidget
 from pymmcore_gui.widgets._stage_control import (
     StagesControlWidget,
@@ -75,7 +75,7 @@ def test_the_panel_hides_zero_only_for_piezos(qtbot: QtBot) -> None:
 # ---------------------------------------------------------------------------
 
 GALVO = "Scanner:AB:33"
-SLOPE = HardwareConstants().slice_calibration_slope_um_per_deg
+SLOPE = NOMINAL_SLICE_SLOPE_UM_PER_DEG  # the default setting
 
 
 class _FakeGalvo:
@@ -197,6 +197,96 @@ def test_spin_converts_degrees_and_microns(
     w.offset.setValue(-80.0)  # um -> deg
     assert state.writes == [pytest.approx(-80.0 / SLOPE)]
     assert "-0.8000" in w.degrees.text()
+
+
+def test_widget_follows_the_slope_setting(
+    qtbot: QtBot, galvo: tuple[CMMCorePlus, _FakeGalvo], settings: Settings
+) -> None:
+    core, state = galvo
+    state.offset = 0.25
+    w = GalvoControlWidget(GALVO, core)
+    qtbot.addWidget(w)
+    assert w.offset.value() == pytest.approx(0.25 * SLOPE)
+
+    # An accepted calibration takes effect without rebuilding the widget:
+    # refresh() re-labels the spin box, the buttons and the spin convert with it.
+    settings.galvo.slice_calibration.slope_um_per_deg = 90.73
+    w.refresh()
+    assert w.offset.value() == pytest.approx(0.25 * 90.73, abs=0.01)
+    assert w.offset.maximum() == pytest.approx(2.0 * 90.73, abs=0.01)
+
+    w.offset.setValue(-80.0)
+    assert state.writes == [pytest.approx(-80.0 / 90.73)]
+    w.step.setValue(10.0)
+    w.plus.click()
+    assert state.offset == pytest.approx(-80.0 / 90.73 + 10.0 / 90.73)
+
+
+def test_a_slope_change_without_refresh_relabels_instead_of_moving(
+    qtbot: QtBot, galvo: tuple[CMMCorePlus, _FakeGalvo], settings: Settings
+) -> None:
+    """A spin edit against a stale slope label re-labels; it never moves."""
+    core, state = galvo
+    state.offset = -0.26
+    w = GalvoControlWidget(GALVO, core)
+    qtbot.addWidget(w)
+    assert w.offset.value() == pytest.approx(-26.00)
+
+    # The setting changes (e.g. a calibration is accepted) with no refresh().
+    settings.galvo.slice_calibration.slope_um_per_deg = 90.73
+    w.offset.stepUp()  # the user steps the box, still labelled at 100 um/deg
+
+    assert state.writes == []
+    assert state.moves == []
+    assert state.offset == -0.26
+    assert w.offset.value() == pytest.approx(-23.59)  # -0.26 deg * 90.73
+    assert w.offset.maximum() == pytest.approx(2.0 * 90.73, abs=0.01)
+
+    # The next edit is in um at the new slope and moves by exactly that much.
+    w.offset.stepUp()
+    assert len(state.writes) == 1
+    moved_um = (state.offset - -0.26) * 90.73
+    assert moved_um == pytest.approx(1.0, abs=0.01)
+    assert len(state.moves) == 1
+    assert state.moves[0][1] == pytest.approx(state.offset, abs=1e-6)
+
+
+def test_an_unread_card_at_relabel_keeps_catching_stale_edits(
+    qtbot: QtBot,
+    galvo: tuple[CMMCorePlus, _FakeGalvo],
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If the re-label cannot read the card, the box still holds an old-slope
+    number, so the next edit is ignored and re-labelled again, never applied."""
+    core, state = galvo
+    state.offset = -0.26
+    w = GalvoControlWidget(GALVO, core)
+    qtbot.addWidget(w)
+    assert w.offset.value() == pytest.approx(-26.00)
+
+    unreadable = True
+
+    def get_property(device: str, prop: str) -> str:
+        if unreadable:
+            raise RuntimeError("serial timeout")
+        return str(state.offset)
+
+    monkeypatch.setattr(core, "getProperty", get_property)
+    settings.galvo.slice_calibration.slope_um_per_deg = 90.73
+    w.offset.stepUp()  # ignored; the re-label cannot read the card
+    assert state.writes == []
+    assert w.offset.value() == pytest.approx(-25.00)  # still the old-slope number
+
+    unreadable = False
+    w.offset.stepUp()  # still against the old label: ignored and re-labelled
+    assert state.writes == []
+    assert state.moves == []
+    assert w.offset.value() == pytest.approx(-23.59)  # -0.26 deg * 90.73
+
+    w.offset.stepUp()  # now in um at the new slope: moves by exactly that much
+    assert len(state.writes) == 1
+    assert (state.offset - -0.26) * 90.73 == pytest.approx(1.0, abs=0.01)
 
 
 def test_writes_are_clamped_to_the_limits(

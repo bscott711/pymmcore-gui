@@ -77,6 +77,7 @@ def collect_scope_state(mmc: CMMCorePlus) -> dict[str, Any]:
     from pymmcore_gui._settings import SettingsV1
     from pymmcore_gui.asi_z_stack.camera_worker_service import CameraWorkerService
     from pymmcore_gui.asi_z_stack.common import HardwareConstants
+    from pymmcore_gui.asi_z_stack.slice_calibration import slice_slope_um_per_deg
 
     hw = HardwareConstants()
     loaded = set(_try(mmc.getLoadedDevices) or ())
@@ -102,6 +103,7 @@ def collect_scope_state(mmc: CMMCorePlus) -> dict[str, Any]:
         "focus_um": _try(mmc.getPosition, focus_device) if focus_device else None,
         "xy_um": list(xy) if xy is not None else None,
         "galvo_offset_deg": prop(hw.galvo_a_label, "SingleAxisYOffset(deg)"),
+        "galvo_slice_slope_um_per_deg": _try(slice_slope_um_per_deg),
         "crisp_state": prop(crisp_label, "CRISP State"),
     }
 
