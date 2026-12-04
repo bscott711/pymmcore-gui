@@ -8,23 +8,27 @@ removal, literal-to-constant with a test); `user` changes what the rig does duri
 see, or needs the rig's checkout or launcher moved, and waits for the user's word. Items are in priority order; items
 without a dependency can run in parallel when their files do not overlap.
 
-"Part A" is the galvo calibration work (run `galvo-calibration`, see "In progress under Part A"). Items that wait for it
-share files with it and are rebased on it once it is on `origin/main`. The unmerged remote branch `feat/epi-mode-toggle`
-(14 commits on `81d7789`) touches `camera_worker.py`, `camera_worker_service.py`, `worker_pool.py`, `_main_window.py`,
-`_ndv_viewers.py`, `_settings.py`, `widget_actions.py`, `core_actions.py`, `_mda_widget.py` and `_galvo_control.py`;
-fixes in those files will conflict with it.
+"Part A" is the galvo calibration work (run `galvo-calibration`, see "In progress under Part A"). Its first PR, #69
+(`3712673`, merged 2026-12-04), changed `_settings.py`, `_async_writer.py`, `_snapshot_save.py`,
+`asi_z_stack/engine.py`, `common.py`, `live_offset.py` and `widgets/_galvo_control.py`; the items that waited for it are
+no longer blocked and build on `origin/main`, where the review's line numbers into those files (taken at `81d7789`) have
+moved. Its remaining plugin PR touches only `pyproject.toml` (an entry point) and `src/pymmcore_gui/galvo_calibration/`.
+The unmerged remote branch `feat/epi-mode-toggle` (14 commits on `81d7789`) touches `camera_worker.py`,
+`camera_worker_service.py`, `worker_pool.py`, `_main_window.py`, `_ndv_viewers.py`, `_settings.py`, `widget_actions.py`,
+`core_actions.py`, `_mda_widget.py`, `_galvo_control.py` and `_argus_stream/_session.py`; fixes in those files will
+conflict with it.
 
 | # | Item | Scope | Class | Depends on | State (2026-12-04) |
 |---|---|---|---|---|---|
-| 1 | Lasers cannot stay on outside a volume | S | safe | none | open |
-| 2 | Teardown always finishes | S | safe | Part A merged (engine.py) | open |
+| 1 | Lasers cannot stay on outside a volume | S | safe | none | in progress |
+| 2 | Teardown always finishes | S | safe | Part A PR #69 (merged 2026-12-04) | open |
 | 3 | Shutdown order and worker death reporting | M | safe | none | open |
-| 4 | Stream sender liveness | M | safe | none (endpoint validation waits for Part A) | open |
-| 5 | Settings cannot be lost or crash startup | S | safe | Part A merged (_settings.py) | open |
-| 6 | The dataset describes itself | M | safe | Part A merged (engine.py, _async_writer.py) | open |
-| 7 | Save failures are loud and bounded | S | safe | Part A merged (_async_writer.py) | open |
+| 4 | Stream sender liveness | M | safe | none | in progress |
+| 5 | Settings cannot be lost or crash startup | S | safe | Part A PR #69 (merged 2026-12-04) | open |
+| 6 | The dataset describes itself | M | safe | Part A PR #69 (merged 2026-12-04) | open |
+| 7 | Save failures are loud and bounded | S | safe | Part A PR #69 (merged 2026-12-04) | open |
 | 8 | Run-ending errors stay visible | M | safe | none | open |
-| 9 | Silent sequence mishandling is announced | M | safe (warnings only) | Part A merged (engine.py) | open |
+| 9 | Silent sequence mishandling is announced | M | safe (warnings and failure-path checks) | Part A PR #69 (merged 2026-12-04) | open |
 | 10 | A test command and a gate that exist | M | safe | none | open |
 | 11 | Docs match the code | M | safe | 1 to 10 for the changelog | open |
 | 12 | Worker pipe protocol | L | safe, hardware-unverified | 3 | open |
@@ -32,6 +36,7 @@ fixes in those files will conflict with it.
 | 14 | Remaining P3 cleanup | M | safe | 2, 6 | open |
 
 ## 1. Lasers cannot stay on outside a volume
+
 - What: when Live ends by itself (drain error, worker death, commit exhaustion, failed arm, config reload), close the
   laser BNCs Live opened, from the thread that stopped Live; skip this when `acquire_for_mda` stops Live, because the
   channel preset has already routed the BNCs and closing them would darken the first volume. `snap_image` and CRISPy's
@@ -39,11 +44,13 @@ fixes in those files will conflict with it.
 - Why: ACQ-02 (also CAM-01): Live routes the laser to the constant-high PLogic cell and only the toolbar toggle closes it,
   so a Live that stops any other way leaves the sample lit with the button showing off. GUI-01: Snap pressed during a run
   opens, then closes, the running channel's laser BNC and saves that to card flash before the service refuses the Snap;
-  the engine does not re-apply an unchanged channel, so a one-channel run keeps that laser off for the remaining volumes.
+  the engine does not re-apply an unchanged channel, so a one-channel run keeps a pulsed laser off for the remaining
+  volumes (561, gated per volume, loses the rest of the current one).
 - Class: safe. Disabling the Snap button during a run is the user's (GUI-01 under "Needs the user's word").
 - Depends on: none.
 
 ## 2. Teardown always finishes
+
 - What: run each step of `ASISPIMEngine.teardown_sequence` in its own guarded block, `close_all_lasers` first; log each
   failure with its traceback and report it through `report_background_exception`; teardown never raises. Capture
   `_original_autoshutter` first in `setup_sequence` (or reset it to `None` and skip the restore while it is `None`).
@@ -52,9 +59,10 @@ fixes in those files will conflict with it.
   finalized, the Argus stream never ends, `finish_reason` reads `completed`, and Snap and Live are refused until another
   MDA runs. ACQ-11: a setup failure before step 3 makes teardown restore autoshutter to the previous run's value.
 - Class: safe.
-- Depends on: Part A merged. Shared files: `asi_z_stack/engine.py`, `tests/test_asi_zstack_engine.py`.
+- Depends on: Part A PR #69 (merged 2026-12-04). Files: `asi_z_stack/engine.py`, `tests/test_asi_zstack_engine.py`.
 
 ## 3. Shutdown order and worker death reporting
+
 - What: `shutdown_mmcore` cancels the MDA and joins its thread (join timeout longer than stall plus drain) before it
   stops the camera worker service; `shutdown_all` catches `BufferError` per worker. `EOFError`/`OSError` on a worker pipe
   becomes `WorkerDiedError(label, exitcode)`. A failed or timed-out spawn shuts its pool down, the service stores the pool
@@ -71,26 +79,27 @@ fixes in those files will conflict with it.
 - Depends on: none.
 
 ## 4. Stream sender liveness
+
 - What: `_start_session()` moves inside the guarded block; `submit()` refuses new volumes once the worker is not alive
   and sets `paused`; an end-of-run fallback finishes the session (`client_abort`, detail "no end-of-run signal") when no
-  plane arrives and no MDA runs; plans with a grid or more than one position are skipped; a cancel mid-volume takes the
-  incomplete volume's slabs out of `unacked` and ends the session, with the give-up timer based on `acked_through`;
-  names are checked with `opym.stream.rawmirror.check_path_component`/`check_raw_root` and the distinct-name rule before
-  sending (skip with the reason); SESSION_END always carries `detail`; one test runs the sender against
-  `opym.stream.receiver.StreamReceiver` in-process; a test checks every feature literal against `SERVER_FEATURES`;
-  `direct_endpoint` is validated as `tcp://host:port`.
-- Why: STR-01: an error in `_start_session()` ends the sender thread silently while `submit()` keeps queuing whole volumes
-  in an unbounded queue (about 46 GB for a 100-timepoint two-channel run of 230 MB volumes). STR-07: with no end-of-run
-  signal (ACQ-01) the session heartbeats "acquiring" and holds the Argus live lease for up to 3600 s. STR-10: a grid plan
-  sends one tile per (t, c) and Argus labels it complete. STR-02: a run stopped mid-volume in slab mode never ends its
-  session; Argus holds it, and the live lease, for up to 3600 s. STR-03: a name opym rejects gets no reply, and the client
-  resends SESSION_START for the rest of the run with no reason shown. STR-06: SESSION_END says `complete` for errored runs
-  and `paused` with no reason. STR-08: no test exercises the real receiver, so STR-02 and STR-03 cannot show in tests.
-  STR-11: a renamed opym feature would turn off silently.
+  plane arrives and no MDA runs; a cancel mid-volume takes the incomplete volume's slabs out of `unacked` and ends the
+  session, with the give-up timer based on `acked_through`; names are checked with
+  `opym.stream.rawmirror.check_path_component`/`check_raw_root` and the distinct-name rule before sending (skip with the
+  reason); SESSION_END always carries `detail`; one test runs the sender against `opym.stream.receiver.StreamReceiver`
+  in-process; a test checks every feature literal against `SERVER_FEATURES`; `direct_endpoint` is validated as
+  `tcp://host:port`.
+- Why: STR-01: an error in `_start_session()` ends the sender thread silently while `submit()` keeps queuing whole
+  volumes in an unbounded queue (about 46 GB for a 100-timepoint two-channel run of 230 MB volumes). STR-07: with no
+  end-of-run signal (ACQ-01) the session heartbeats "acquiring" and holds the Argus live lease for up to 3600 s. STR-02:
+  a run stopped mid-volume in slab mode never ends its session; Argus holds it, and the live lease, for up to 3600 s.
+  STR-03: a name opym rejects gets no reply, and the client resends SESSION_START for the rest of the run with no reason
+  shown. STR-06: SESSION_END says `complete` for errored runs and `paused` with no reason. STR-08: no test exercises the
+  real receiver, so STR-02 and STR-03 cannot show in tests. STR-11: a renamed opym feature would turn off silently.
 - Class: safe. The mid-run gap rule in opym (STR-02) and changing `reason` (STR-06) are the user's.
-- Depends on: none, except the `direct_endpoint` validation. Shared file with Part A: `_settings.py` (that validation).
+- Depends on: none (the `direct_endpoint` validation in `_settings.py` waited for Part A PR #69, merged 2026-12-04).
 
 ## 5. Settings cannot be lost or crash startup
+
 - What: one lock-guarded writer (dump on the calling thread, write `pmm_settings.json.tmp`, fsync, `os.replace`, keep
   `pmm_settings.json.bak`); when the file does not parse, load `.bak`, log at ERROR and show a persistent notice; a section
   that is not a dict or fails its constraints falls back alone (validate with the field metadata); unknown keys are kept
@@ -104,9 +113,10 @@ fixes in those files will conflict with it.
   partial fallbacks (a saved `all_rows` running as `legacy`) reach only stderr. SET-12: a backlog budget of 0 drops most
   frames.
 - Class: safe.
-- Depends on: Part A merged. Shared files: `_settings.py`, `tests/test_settings.py`.
+- Depends on: Part A PR #69 (merged 2026-12-04). Files: `_settings.py`, `tests/test_settings.py`.
 
 ## 6. The dataset describes itself
+
 - What: `<store>/.acquisition.json` written once at start (`.part` then `os.replace`, never overwrite, never raise):
   summary metadata, timing settings and per-channel slice timing, the readout used and its source, the cameras' armed
   timing, software versions (pymmcore-gui, opym pin, CRISPy), cfg name and sha256, `HardwareConstants`, the settings
@@ -122,10 +132,12 @@ fixes in those files will conflict with it.
   TIM-07: the held-on 561 gets 3.58, 4.05 or 1.45 times the 488 light per plane, recorded nowhere. TIM-11: `FilterFreqY`
   shapes every settle value and is never read.
 - Class: safe (additive files).
-- Depends on: Part A merged; reuse its sidecar helper (Part A writes `.galvo_scan.json` from the same hook). Shared files:
+- Depends on: Part A PR #69 (merged 2026-12-04); reuse the sidecar writer it added, `AsyncWriter._write_galvo_sidecar`
+  in `_async_writer.py` (writes `.galvo_scan.json` once from `sequenceStarted`, the same hook). Files:
   `asi_z_stack/engine.py`, `_async_writer.py`, `tests/test_asi_zstack_engine.py`, `tests/test_async_writer.py`.
 
 ## 7. Save failures are loud and bounded
+
 - What: a writer that cannot be created is reported once (sticky) and its label remembered so frames do not retry it (or
   all writers are built before `run_mda`, as the single-camera path does); `AsyncWriter.sequenceFinished` joins the drain
   thread with a timeout, reports "save still writing" and writes the end file with `state: "writer_hung"`; a persistent
@@ -135,9 +147,10 @@ fixes in those files will conflict with it.
   the relay thread and the run never ends. REC-04 (notice half): a full disk is reported once by a non-sticky toast while
   the run goes on for hours with nothing saved.
 - Class: safe. Cancelling the run (REC-04, REC-05) is the user's.
-- Depends on: Part A merged. Shared files: `_async_writer.py`, `tests/test_async_writer.py`.
+- Depends on: Part A PR #69 (merged 2026-12-04). Files: `_async_writer.py`, `tests/test_async_writer.py`.
 
 ## 8. Run-ending errors stay visible
+
 - What: an exception from the MDA thread, or a run with `finish_reason == ERRORED`, gives a sticky notice and a status-bar
   "last run" label; `EXCEPTION_LOG` and the notification list are bounded and hold formatted text, not live tracebacks,
   and `show_locals` only under `--debug`; the excepthooks are installed at the top of `create_mmgui` and a config load
@@ -152,6 +165,7 @@ fixes in those files will conflict with it.
 - Depends on: none.
 
 ## 9. Silent sequence mishandling is announced
+
 - What: at `setup_sequence`, warn for Legacy with differing exposures (naming the exposure used), a channel with "Z stack"
   unchecked, a nonzero `z_offset`, and per-position z or sub-sequence z plans; skip non-`AcquireImage` actions with a
   warning; override `_set_event_channel` and `_set_event_xy_position` to raise after a failed hardware command; compute
@@ -167,15 +181,19 @@ fixes in those files will conflict with it.
   TIM-05: an override below the real readout is never compared. TIM-08: an exposure below 0.25 ms gives no camera pulse
   and a stall instead of an error. TIM-10: opening the timing widget rewrites stored values. TIM-09: the preview shows
   488 timing for 561 channels.
-- Class: safe (warnings only; ACQ-06 and TIM-08 act only on runs that would already mislabel or stall). The behaviour
-  halves are the user's.
-- Depends on: Part A merged. Shared files: `asi_z_stack/engine.py`, `tests/test_asi_zstack_engine.py`.
+- Class: safe (warnings, plus three changes that act only on runs that already go wrong: ACQ-06 raises after a hardware
+  command has failed, TIM-08 refuses an exposure that gives no camera pulse, ACQ-05 skips autofocus and custom-action
+  events, which today fire an unrequested laser volume and which the rig's cfg cannot produce while Core-AutoFocus is
+  unset). The behaviour halves are the user's.
+- Depends on: Part A PR #69 (merged 2026-12-04). Files: `asi_z_stack/engine.py`, `tests/test_asi_zstack_engine.py`.
 
 ## 10. A test command and a gate that exist
+
 - What: `tests/conftest.py` detects Micro-Manager and skips only tests that need it (a registered `requires_mm` marker
   with `--strict-markers`, `faulthandler_timeout = 120`); the two `run_mda` tests in `test_main_window` cancel and join in
   `try/finally`; an autouse fixture resets `CameraWorkerService._active`; `test_galvo_position` skips only when no
-  Micro-Manager is found; a tracked file records the sibling SHAs; a CI workflow checks this repo out beside `CRISPy`,
+  Micro-Manager is found; a tracked file records the sibling SHAs; the app logs its commit, version and sibling HEADs to
+  `pymmcore-gui.log` at startup (RIG-03, app half); a CI workflow checks this repo out beside `CRISPy`,
   `ndv`, `pymmcore-widgets` (and `peach-pit-plugin`) at those SHAs and runs `uv sync --frozen` on ubuntu and windows with
   Python 3.13, `setup-mm-test-adapters` pinned by SHA, the bundle job manual; the lint subset that can be green now (ruff
   format, ruff check, typos with the ASI `Aquisition` identifier allowed, `mypy src` against a baseline; pyright
@@ -186,11 +204,18 @@ fixes in those files will conflict with it.
   sibling refs are pinned nowhere; 64 failures and 1 collection error on CRISPy main all pass on `deab8fc`. TEST-01 (also
   TEST-02, RIG-06): CI has never run on the fork and could not install the project. TEST-09: no lint gate exists (mypy
   276, pyright 491 at base). TEST-12: the matrix tests neither Linux nor the rig's setup. RIG-09: `fix_preview.py` would
-  revert the #21 live-view fix if run.
-- Class: safe. Enabling Actions and a required check on the fork is the user's (TEST-01).
-- Depends on: none. Shared file with Part A: `pyproject.toml` (markers and ini options; Part A adds an entry point).
+  revert the #21 live-view fix if run. RIG-03 (app half): nothing in the GUI or its logs records which commit runs.
+  TEST-08: the failure paths of an unattended run that no test exercises. Each fix PR of items 1 to 9 adds the test for
+  its own path (a raising teardown step with item 2, a writer that fails on every frame or cannot create its store with
+  item 7, a real camera-worker process dying with item 3, the settings write path with item 5); item 10 adds the rest,
+  among them a pause mid-volume against the SPIM engine.
+- Class: safe. Enabling Actions and a required check on the fork is the user's (TEST-01). A read token for the private
+  sibling `peach-pit-plugin`, if the workflow installs the `plugins` extra, is the user's too.
+- Depends on: none. Shared file with Part A's plugin PR: `pyproject.toml` (markers and ini options; the plugin adds an
+  entry point). The TEST-08 pause test goes into `tests/test_asi_zstack_engine.py`.
 
 ## 11. Docs match the code
+
 - What: rewrite CONTRIBUTING "Deploying to the acquisition PC" (deploy branch, explicit push, rollback, sibling SHAs, the
   scheduled backfill task and a versioned wrapper and args example, the X710 1 Gbps rule, log locations, the current
   Argus path); README setup and tests; fill CHANGELOG `[Unreleased]` (#67, #68 and items 1 to 10); fix PRIVACY.md and the
@@ -207,10 +232,11 @@ fixes in those files will conflict with it.
   differ in two behaviours. FORK-03 (docs half): CHANGELOG says the fork is based on upstream up to 2026-04-07, false for
   five files.
 - Class: safe.
-- Depends on: items 1 to 10 for the changelog. Shared files with Part A: `_settings.py` (SET-05),
-  `asi_z_stack/engine.py` and `asi_z_stack/common.py` (ACQ-15).
+- Depends on: items 1 to 10 for the changelog. Files: `_settings.py` (SET-05), `asi_z_stack/engine.py` and
+  `asi_z_stack/common.py` (ACQ-15).
 
 ## 12. Worker pipe protocol
+
 - What: an arm id in `ArmCmd`, echoed in `ArmedMsg`/`FrameMsg`/`StoppedMsg`, mismatches discarded; request ids for ROI and
   property replies; the service claims its state under the lock before any pipe I/O (one owner per pipe) and keeps
   `_live_thread` until it exits; at MDA arm the cached ROI is checked against the ROI each camera reports; the worker logs
@@ -223,22 +249,25 @@ fixes in those files will conflict with it.
   a preset that enlarges the frame fails every acquisition with a message that does not name the cause. CAM-12: an error
   in `begin_release` keeps the main window from ever showing.
 - Class: safe, hardware-unverified.
-- Depends on: 3 (same files). Shared file with Part A: `asi_z_stack/engine.py` (the CAM-08 per-volume warning).
+- Depends on: 3 (same files). Also `asi_z_stack/engine.py` (the CAM-08 per-volume warning).
 
 ## 13. Hardware profile checks at config load
+
 - What: at config load, parse each `Lasers` preset's `OutputChannel` and compare it with `laser_bnc_addr` and
-  `shutter_gated_wavelengths` (ERROR and a notice on mismatch); warn when Live starts on a preset with no BNC; warn with a
-  persistent notice when an ASI config lacks a required device label; check Tiger replies for `:A` and retry a failed
-  laser-off once before reporting; keep each device name in one place with a test that the values are identical.
+  `shutter_gated_wavelengths` (ERROR and a notice on mismatch); warn when Live starts on a preset with no BNC; warn with
+  a persistent notice when an ASI config lacks a required device label; log Tiger replies that do not start with `:A`
+  (no raise until bench-verified) and retry a failed laser-off once before reporting; keep each device name in one place
+  with a test that the values are identical.
 - Why: SET-03: the laser wiring is stored twice and the 2025 profiles disagree with the code; a preset name not in the
   table gives Snap and Live with no laser and no 561 hold-open, silently. SET-04: with one ASI label renamed the stock
   engine is installed and the next MDA is a software z-stack, with nothing logged. ACQ-07: Tiger replies are never
   checked, so a failed laser-off passes silently and may edit another PLogic cell. SET-09: the same device names live in
   up to three places.
 - Class: safe (warnings).
-- Depends on: none. Part A files it touches: `asi_z_stack/common.py`, `_settings.py` (SET-09).
+- Depends on: none. Also touches `asi_z_stack/common.py`, `_settings.py` (SET-09).
 
 ## 14. Remaining P3 cleanup
+
 - What: remove `ASIStationaryTriggerEngine` or move it to the bench tools (ACQ-12); an MDA-running guard and a `get()`
   timeout in the bench tools (ACQ-14); remove `close_global_shutter` and `processes_alive` (FORK-10); stop the ndv
   debounce from re-dispatching after `forget_viewer` (FORK-01); bound-method connections instead of lambdas over `self`
@@ -250,7 +279,7 @@ fixes in those files will conflict with it.
 - Why: each is P3 or a small P2 (FORK-01: a viewer response can land on a deleted dock and pin the display store; REC-06:
   a crash loses the `z` array that opym's step reader needs).
 - Class: safe.
-- Depends on: 2 and 6. Shared files with Part A: `asi_z_stack/engine.py` (ACQ-12), `widgets/_galvo_control.py`
+- Depends on: 2 and 6. Files: `asi_z_stack/engine.py` (ACQ-12), `widgets/_galvo_control.py`
   (GUI-09), `_snapshot_save.py` and `_async_writer.py` (REC-15), `tests/test_stage_control.py` (FORK-09).
 
 ## Needs the user's word
@@ -261,7 +290,7 @@ Each line: what would change; why; what the user would see on the rig.
   push after the user's go, and CONTRIBUTING stops saying "track main". Why: whoever pushes to the branch the rig has
   checked out deploys at its next launch; local refs show GitHub `feat/piezo-camera-only` moved to `81d7789` (#67, #68)
   between 2026-11-08 and 2026-12-04, and whether that was intended is unknown. Rig: if it is still on that branch, its
-  next launch runs #67 and #68; after the change nothing new runs until the user's push.
+  next launch pulls #68 (the checkout held #67 on 2026-11-08); after the change nothing new runs until the user's push.
 - RIG-02 (launcher message): after a detached rollback the launcher logs "detached at X, not updating" instead of "pull
   failed". Why: the rollback that sticks is logged as a failure. Rig: a different line in `update.log`.
 - RIG-03 (launcher half): the launcher logs branch, HEAD sha and pull result at every launch, and the app toasts when the
@@ -271,6 +300,9 @@ Each line: what would change; why; what the user would see on the rig.
   `uv run --frozen --no-sync`. Why: `uv run` at launch syncs and may re-lock; a lock change while offline, or while the
   backfill holds `.venv` files, can stop the GUI from starting. Rig: a failed sync launches the previous environment with
   a log line; launch never rewrites `uv.lock`.
+- SET-14 (launcher half, also GUI-12): the launcher skips `git pull` while a GUI instance holds the lock. Why: a second
+  desktop launch pulls into the checkout a running session uses. Rig: a second launch no longer changes the code under a
+  running session.
 - REC-04 (cancel): cancel the run on the first ENOSPC/EIO/EROFS or after N consecutive write failures, optionally as a
   setting. Why: a full disk lets the run illuminate and move hardware for hours with nothing saved. Rig: such a run
   stops with a sticky notice.
@@ -306,8 +338,11 @@ Each line: what would change; why; what the user would see on the rig.
 - TIM-10 (bounds): `Field(ge=...)` bounds on the timing settings. Why: unbounded values run as stored. Rig: a stored
   out-of-range value falls back to the default.
 - STR-02 (opym rule): opym ACKs the slabs of an abandoned volume, or accepts a client "abandon" message. Why: one missing
-  plane mid-run would freeze the ACK floor until the RAM cap pauses the stream (plausible, not reproduced). Rig: such a run keeps streaming; needs an opym
-  protocol change.
+  plane mid-run would freeze the ACK floor until the RAM cap pauses the stream (plausible, not reproduced). Rig: such a
+  run keeps streaming; needs an opym protocol change.
+- STR-10: the stream skips plans with a grid, or a position sub-sequence with a grid, as it already skips plans with more
+  than one position. Why: today Argus keeps one tile per (t, c) and labels that copy complete. Rig: a grid-plan run is not
+  streamed (the status bar shows "Argus: skipped") and reaches Argus by backfill.
 - STR-04: the stream sends the sanitized channel name the local save uses. Why: names with spaces or parentheses differ
   between the PC and Argus. Rig: Argus store names change to match the PC.
 - STR-05: take the volume time from data stamped on the MDA thread. Why: today it is when the GUI thread dequeued the
@@ -349,10 +384,13 @@ Each line: what would change; why; what the user would see on the rig.
 
 ## In progress under Part A
 
-Run `galvo-calibration`, not findings of the review: the galvo slice calibration slope becomes one persisted setting with
-provenance instead of a constant and two literal fallbacks; the calibration plugin `pymmcore_gui.galvo_calibration`; the
-per-acquisition sidecar `.galvo_scan.json`. Its hardware measurement on the rig is outstanding. Part A's own open
-questions are tracked there, not here.
+Run `galvo-calibration`, not findings of the review. On main since PR #69 (`3712673`, merged 2026-12-04): the galvo
+slice calibration slope is one persisted setting with provenance, `Settings.galvo.slice_calibration` (read through
+`asi_z_stack/slice_calibration.py`), instead of a constant and two literal fallbacks, and every store gets the
+per-acquisition sidecar `.galvo_scan.json`. Still in progress: the calibration plugin `pymmcore_gui.galvo_calibration`
+(`src/pymmcore_gui/galvo_calibration/` and a `pyproject.toml` entry point), not merged. The hardware measurement of the
+slope on the rig is outstanding; until then the setting's default is the nominal 100 um/deg, "nominal, never measured".
+Part A's own open questions are tracked there, not here.
 
 ## Report to other repos (not acted on)
 
@@ -366,6 +404,9 @@ questions are tracked there, not here.
   (v0.10-era) and installs as `0.1.dev321`, below the declared `>=0.12.0`; `enable_set_origin` (fork #1) is missing; the
   int32 property overflow, stage polling off the GUI thread and the TimePlan zero-interval fixes exist only on the
   unmerged `fix/integer-property-overflow` (FORK-09).
+- Upstream candidates, listed in the review's "Fork delta": superqt `a355236`; pymmcore-gui upstream (plugin loader,
+  sticky notifications, `freeze_support`, threading excepthook, log isolation, splash, clean core shutdown); pymmcore-plus
+  (`AsyncWriter`).
 - opym docs (STR-13): `docs/STREAMING_PROTOCOL.md` still describes a hand-ported `_protocol.py` and calls
   `backfill_client` a diverged copy not to use from Windows; `docs/SSH_BACKFILL.md` says to run `opym-backfill-send` from
   the pymmcore-gui install, which no longer declares it (the rig runs `python -m pymmcore_gui._argus_stream.backfill_send`);

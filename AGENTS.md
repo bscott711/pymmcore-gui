@@ -12,15 +12,19 @@ awareness, consider the lower-level library instead (the user's forks only). Rev
 
 - `src/pymmcore_gui/asi_z_stack/`: the OPM engine `ASISPIMEngine` (`engine.py`), Tiger and PLogic commands
   (`asi_controller.py`), the slice timing model (`spim_timing.py`), galvo scan and live offset, `common.py`
-  (`HardwareConstants`), bench tools (`diagnostics.py` and others, run from the GUI console).
+  (`HardwareConstants`), bench tools (`diagnostics.py` and others, run from the GUI console). The galvo slice slope is
+  the setting `Settings.galvo.slice_calibration` (value and provenance; nominal 100 um/deg until measured on the rig),
+  read through `slice_calibration.py` (`slice_slope_um_per_deg`, `effective_slope`) at each use, never a code constant.
 - Camera workers (also in `asi_z_stack/`): each camera lives in its own process (`camera_worker.py`), driven over pipes
   by `worker_pool.py` and owned by `camera_worker_service.py`; `camera_handoff.py` moves the cameras out of the main core.
-- Writers: `_async_writer.py` (background writer, bounded backlog), `_multi_camera_handler.py`,
+- Writers: `_async_writer.py` (background writer, bounded backlog; writes each store's `.galvo_scan.json` once at
+  sequence start, and `.run_status.json` for a store that got no frames), `_multi_camera_handler.py`,
   `_spectral_channel_handler.py` (one store per spectral region), `_vendored/mda_handlers/` (copy of the pymmcore-plus
   0.18.1 writers with two changes, FORK-08).
 - `_argus_stream/`: live stream to Argus and the backfill wrapper `backfill_send.py` (contracts from opym, below).
 - `_settings.py` (all persisted settings), `_plugins.py` (`pymmcore_gui.plugins` entry points), `_main_window.py`,
-  `_ndv_viewers.py`, `widgets/`. `galvo_calibration/` arrives with the galvo calibration work (Part A in the roadmap).
+  `_ndv_viewers.py`, `widgets/`. `galvo_calibration/` (the calibration plugin) arrives with Part A's second PR, not
+  merged yet (Part A in the roadmap; its first PR, #69, added the slope setting and `.galvo_scan.json`).
 - Siblings, editable path sources in `pyproject.toml`: `../CRISPy` (the tests need branch
   `feat/piezo-led-joystick-on-ui-polish` at `deab8fc`; on CRISPy main 64 tests fail and one module fails to collect),
   `../ndv`, `../pymmcore-widgets`, and `../peach-pit-plugin` for the `plugins` extra. No file pins their SHAs (TEST-03).
@@ -30,8 +34,9 @@ awareness, consider the lower-level library instead (the user's forks only). Rev
 
 ## Run
 
-- Install `uv sync`; run `uv run mmgui` (options `--demo-config`, `--no-telemetry`, `--debug`); settings
-  `mmgui settings --edit|--reveal|--reset`.
+- Install `uv sync`; run `uv run mmgui` (the same as `uv run mmgui run`; `-c <cfg>` works on both). The options
+  `--demo-config`, `--no-telemetry` and `--debug` need the subcommand spelled out: `uv run mmgui run --debug`. Settings:
+  `uv run mmgui settings --edit|--reveal|--reset`.
 - The rig: desktop shortcut, `launch_gui.vbs` (hidden), `launch_gui.ps1`: `git pull --ff-only` of the checked-out branch,
   activate `.venv`, `uv run python -m pymmcore_gui run --debug`; a nonzero exit shows a message box.
 - Settings file: `%LOCALAPPDATA%\pymmcore-gui\pymmcore-gui\pmm_settings.json` (Linux `~/.local/share/pymmcore-gui/`),
@@ -41,15 +46,16 @@ awareness, consider the lower-level library instead (the user's forks only). Rev
 
 ## Test
 
-- With Micro-Manager installed (the rig, CI): `uv run pytest`.
+- With Micro-Manager installed (a development PC with the demo adapters; CI once roadmap item 10 lands): `uv run pytest`.
+  Not in the rig's checkout: see the rig procedure below.
 - Without it (Argus): `uv run pytest` errors every test, because the autouse `mmcore` fixture in `tests/conftest.py`
   loads `test_config.cfg` into a real core. What works today is `--noconftest` plus a fixture shim that is not in the repo
   yet; roadmap item 10 replaces it with a `requires_mm` marker. The shim gives exactly two fixtures: a session-scoped
   `qapp_cls` returning `pymmcore_gui._app.MMQApplication`, and an autouse `settings` that yields a fresh default
   `Settings()` with `pymmcore_gui._settings._GLOBAL_SETTINGS` patched to it. From a worktree root, after
-  `uv sync --frozen` there:
+  `uv sync --frozen` there (paste the block without its two leading spaces):
 
-  ```
+  ```bash
   SHIM=$(mktemp -d); cat > "$SHIM/argus_testplugin.py" <<'EOF'
   import os
   from unittest.mock import patch
@@ -133,7 +139,8 @@ module and its `main`.
 - `PYMM_SIGNALS_BACKEND=qt` (`__init__.py`): slots of plain objects run on the thread that connected them, the GUI thread.
 - `fix_preview.py` at the root must not be run (it reverts the #21 live-view fix, RIG-09).
 - Channel 2 is magenta everywhere, never red-green. Datasets under `/mmfs1` and `/mmfs2` are never deleted or rewritten.
-- Unmerged `origin/feat/epi-mode-toggle` touches the camera-worker, main-window and galvo files that fixes also touch.
+- Unmerged `origin/feat/epi-mode-toggle` touches the camera-worker, main-window, galvo, core-action and stream-session files
+  that fixes also touch.
 - No time or effort estimates in plans or docs.
 
 ## Conventions & Project Principles
