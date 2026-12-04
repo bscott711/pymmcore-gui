@@ -2,7 +2,7 @@
 import logging
 import math
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -17,6 +17,7 @@ from pymmcore_plus.metadata import (
 )
 from useq import MDAEvent, MDASequence
 
+from pymmcore_gui._exceptions import report_background_exception
 from pymmcore_gui._settings import (
     SliceCalibrationV1,
     SpimTimingSettingsV1,
@@ -94,6 +95,16 @@ _GALVO_SCAN_PROPS = (
     "SingleAxisXOffset(deg)",
     "SingleAxisXAmplitude(deg)",
 )
+
+
+class _TeardownIncompleteError(RuntimeError):
+    """One or more ``teardown_sequence`` steps failed (the rest still ran).
+
+    Shown as a sticky notice: the hardware may be left in a run state (galvo
+    sweeping, PLogic clock on, a laser open) until the user checks it.
+    """
+
+    persistent_notice = True
 
 
 @dataclass
@@ -1153,6 +1164,9 @@ class ASISPIMEngine(_ASITriggerEngineBase):
         self._galvo_timing_before: dict[str, str] | None = None
         # Set once parking has failed this run (reset in setup_sequence).
         self._park_disabled = False
+        # Whether this run's setup_sequence captured _original_autoshutter
+        # (reset at the top of setup_sequence; see _restore_autoshutter).
+        self._autoshutter_captured = False
 
     def _check_galvo_reach(
         self,
@@ -1510,6 +1524,9 @@ class ASISPIMEngine(_ASITriggerEngineBase):
         """Prepare hardware and calculate Z-stack parameters."""
         from pymmcore_gui._settings import SettingsV1
 
+        # Teardown restores autoshutter only to a value this run captured
+        # (step 3 below); a setup that fails before then leaves it alone.
+        self._autoshutter_captured = False
         self._refuse_dead_pool()
         self._galvo_record = None
 
@@ -1617,6 +1634,7 @@ class ASISPIMEngine(_ASITriggerEngineBase):
         # 3. Prepare Hardware
         logger.info("--- SEQUENCE STARTED: Preparing PLogic and Camera ---")
         self._original_autoshutter = self.mmcore.getAutoShutter()
+        self._autoshutter_captured = True
         self.mmcore.setAutoShutter(False)
         # Circular-buffer sizing reads geometry from CameraWorkerService,
         # not the main-process core -- see _warn_if_circular_buffer_too_small's
@@ -1760,25 +1778,80 @@ class ASISPIMEngine(_ASITriggerEngineBase):
         _attach_galvo_record(summary, self._galvo_record)
         return summary
 
+    def _teardown_step(
+        self,
+        name: str,
+        step: Callable[[], object],
+        failed: list[tuple[str, Exception]],
+    ) -> None:
+        """Run one teardown step; log and record a failure instead of raising."""
+        try:
+            step()
+        except Exception as e:
+            logger.error(
+                f"Teardown step '{name}' failed; continuing with the rest.",
+                exc_info=True,
+            )
+            failed.append((name, e))
+
+    def _restore_autoshutter(self) -> None:
+        """Put back the autoshutter value this run's setup captured, if any."""
+        if not self._autoshutter_captured:
+            logger.debug(
+                "Autoshutter left as is: setup did not capture it for this run."
+            )
+            return
+        self.mmcore.setAutoShutter(self._original_autoshutter)
+
     def teardown_sequence(self, sequence: MDASequence) -> None:
-        """Clean up hardware state after the sequence finishes."""
+        """Clean up hardware state after the sequence finishes.
+
+        Never raises: each step runs on its own, so one serial error cannot
+        skip the laser safety net or the worker release, and the runner still
+        emits ``sequenceFinished`` (which finalizes the stores). Failed steps
+        are logged with their traceback and reported once at the end.
+        """
         logger.info("--- SEQUENCE FINISHED: Cleaning up hardware ---")
-        self._warn_if_piezo_moved()
-        self._log_drift_summary()
-        set_plogic_evaluation_clock(self.hw.tiger_comm_hub_label, running=False)
-        if self.hw.galvo_a_label in self.mmcore.getLoadedDevices():
-            self.mmcore.setProperty(self.hw.galvo_a_label, "SPIMState", "Idle")
+        failed: list[tuple[str, Exception]] = []
+        step = self._teardown_step
+        mmc = self.mmcore
+        galvo = self.hw.galvo_a_label
+        step("piezo check", self._warn_if_piezo_moved, failed)
+        step("drift summary", self._log_drift_summary, failed)
+        step(
+            "PLogic clock off (PM E=0)",
+            lambda: set_plogic_evaluation_clock(
+                self.hw.tiger_comm_hub_label, running=False
+            ),
+            failed,
+        )
+        galvo_loaded = False
+        try:
+            galvo_loaded = galvo in mmc.getLoadedDevices()
+        except Exception as e:
+            logger.error(
+                "Teardown step 'galvo device check' failed; skipping the galvo "
+                "restore steps.",
+                exc_info=True,
+            )
+            failed.append(("galvo device check", e))
+        if galvo_loaded:
+            step(
+                "SPIMState=Idle",
+                lambda: mmc.setProperty(galvo, "SPIMState", "Idle"),
+                failed,
+            )
             # Undo this run's sweep (amplitude and center shift) so Live/Snap
             # image the same plane they did before the MDA.
-            self._restore_galvo_scan()
-            self._return_galvo_to_live_offset()
-            self._restore_galvo_timing()
+            step("galvo sweep restore", self._restore_galvo_scan, failed)
+            step("galvo Live offset", self._return_galvo_to_live_offset, failed)
+            step("galvo timing restore", self._restore_galvo_timing, failed)
 
         # Belt-and-suspenders: exec_event's own finally block already closes
         # any shutter-gated laser it opened after every burst, so this is
         # only a safety net against a run aborting between volumes.
         if self.hw.laser_open_full_stack:
-            close_all_lasers()
+            step("close lasers", close_all_lasers, failed)
 
         # Deliberately not closing the global shutter here -- it's
         # session-level infrastructure (opened once via
@@ -1786,9 +1859,24 @@ class ASISPIMEngine(_ASITriggerEngineBase):
         # individual lasers), not something to toggle per MDA run. The
         # sibling repo's own cleanup never closes it either.
         time.sleep(0.1)
-        self.mmcore.setAutoShutter(self._original_autoshutter)
-        self._reclaim_from_workers()
+        step("autoshutter restore", self._restore_autoshutter, failed)
+        step("camera worker release", self._reclaim_from_workers, failed)
         logger.info("--- Hardware cleanup complete ---")
+        if failed:
+            self._report_teardown_failures(failed)
+
+    def _report_teardown_failures(self, failed: list[tuple[str, Exception]]) -> None:
+        """Raise one sticky GUI notice naming every teardown step that failed."""
+        try:
+            names = ", ".join(name for name, _ in failed)
+            err = _TeardownIncompleteError(
+                f"{len(failed)} cleanup step(s) failed: {names}. Check the "
+                "lasers, galvo and PLogic before the next run (details in the log)."
+            )
+            err.__cause__ = failed[0][1]
+            report_background_exception(err, "MDA teardown")
+        except Exception:
+            logger.exception("Could not report the failed teardown steps.")
 
 
 class ASIStationaryTriggerEngine(_ASITriggerEngineBase):
