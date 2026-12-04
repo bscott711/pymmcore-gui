@@ -1,9 +1,14 @@
+import contextlib
 import json
+import logging
 import math
 import numbers
 import os
 import threading
+import time
 import warnings
+from contextvars import ContextVar
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal, cast
 
@@ -39,6 +44,22 @@ SETTINGS_FILE_NAME = USER_DATA_DIR / "pmm_settings.json"
 TESTING = "PYTEST_VERSION" in os.environ
 _GLOBAL_SETTINGS: "SettingsV1 | None" = None
 
+# Child of the ``pymmcore_gui`` logger, which ``_gui_log`` writes to a file.
+logger = logging.getLogger(__name__)
+
+# Keys this version still recognises in a file but no longer uses: they are
+# migrated (``window.initial_widgets``) or removed, so they are not carried over
+# when the file is rewritten. Any other key this version does not know is kept.
+_RETIRED_KEYS: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("window", "initial_widgets"),
+        ("image_focus",),
+        ("spot_focus", "edge_box_2"),
+        ("spot_focus", "params", "hold_band_um"),
+        ("spot_focus", "params", "max_edge_disagreement_um"),
+    }
+)
+
 
 class BaseMMSettings(BaseSettings):
     """Config shared across all settings subclasses."""
@@ -73,6 +94,10 @@ class MMGuiUserPrefsSource(PydanticBaseSettingsSource):
 
         if not (content := MMGuiUserPrefsSource.content()):
             # file exists but is empty
+            logger.warning(
+                "Settings file %s is empty; every setting is at its default",
+                SETTINGS_FILE_NAME,
+            )
             return {}
 
         values = json.loads(content)
@@ -85,7 +110,16 @@ class MMGuiUserPrefsSource(PydanticBaseSettingsSource):
         try:
             return MMGuiUserPrefsSource.values()
         except Exception as e:
-            # Never block the application from starting because of a settings file
+            # Never block the application from starting because of a settings file,
+            # but keep the unreadable file: the next flush writes over it.
+            copy = _keep_unreadable_copy(SETTINGS_FILE_NAME)
+            logger.error(
+                "Could not read settings from %s (%s); every setting is at its "
+                "default. The unreadable file %s",
+                SETTINGS_FILE_NAME,
+                e,
+                f"is kept as {copy}" if copy else "could not be copied",
+            )
             warnings.warn(
                 f"Failed to read settings from {SETTINGS_FILE_NAME}: {e}",
                 RuntimeWarning,
@@ -98,7 +132,10 @@ class MMGuiUserPrefsSource(PydanticBaseSettingsSource):
         if os.getenv("MMGUI_NO_SETTINGS"):  # pragma: no cover
             return {}
         values = self._read_settings()
-        return _good_data_only(SettingsV1, values, warn=True)
+        cleaned = _good_data_only(SettingsV1, values, warn=True)
+        if (guard := _BUILD_GUARD.get()) is not None:
+            guard.apply(cleaned)
+        return cleaned
 
     def get_field_value(
         self, field: FieldInfo, field_name: str
@@ -108,51 +145,171 @@ class MMGuiUserPrefsSource(PydanticBaseSettingsSource):
         return None, "", False  # pragma: no cover
 
 
+def _settings_warning(message: str, path: tuple[str, ...]) -> None:
+    """Warn about a value of the settings file that is not used, and log it."""
+    warnings.warn(message, RuntimeWarning, stacklevel=3)
+    logger.warning("%s [settings key %s]", message, ".".join(path))
+
+
+def _model_annotation(field: FieldInfo) -> type[BaseModel] | None:
+    """Return the field's model class if the field is a nested section, else None."""
+    annotation = field.annotation
+    if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+        return annotation
+    return None
+
+
+def _field_adapter(field: FieldInfo) -> TypeAdapter[Any]:
+    """Validator for one field, with its constraints (``ge=`` etc.) applied."""
+    if field.metadata:
+        annotated = cast("Any", Annotated)[(field.annotation, *field.metadata)]
+        return TypeAdapter(annotated)
+    return TypeAdapter(field.annotation)
+
+
 def _good_data_only(
-    cls: type[BaseModel], data: dict[str, Any], warn: bool = True
+    cls: type[BaseModel],
+    data: dict[str, Any],
+    warn: bool = True,
+    *,
+    _path: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Attempt to extract only the good fields from `data` that are valid for `cls`."""
     cleaned: dict[str, Any] = {}
     model_fields = cls.model_fields
     for key, value in data.items():
+        path = (*_path, key)
         if key in model_fields:
             # check whether the value is valid for the field
             field = model_fields[key]
-            annotation = field.annotation
-            if isinstance(annotation, type) and issubclass(annotation, BaseModel):
+            if (section := _model_annotation(field)) is not None:
                 if isinstance(value, dict):
-                    cleaned[key] = _good_data_only(annotation, value, warn=warn)
+                    cleaned[key] = _good_data_only(section, value, warn, _path=path)
                 elif warn:
                     # null, a number, a list...: the section keeps its defaults
-                    warnings.warn(
+                    _settings_warning(
                         f"Could not validate key {key!r} from settings file: "
                         f"expected an object, got {value!r}",
-                        RuntimeWarning,
-                        stacklevel=2,
+                        path,
                     )
             else:
                 try:
-                    TypeAdapter(field.annotation).validate_python(value)
+                    _field_adapter(field).validate_python(value)
                     cleaned[key] = value
                 except ValidationError as e:
                     if warn:
-                        warnings.warn(
+                        _settings_warning(
                             f"Could not validate key {key!r} from settings file: {e}",
-                            RuntimeWarning,
-                            stacklevel=2,
+                            path,
                         )
         elif warn:
             # user supplied something that doesn't exist in the model
             # ignore it, but warn the user
-            warnings.warn(
-                f"Key {key!r} from settings file not found in model.",
-                RuntimeWarning,
-                stacklevel=2,
+            _settings_warning(
+                f"Key {key!r} from settings file not found in model.", path
             )
             # we still include it for backwards compatibility
             # it could be an additional function that "cleans" settings.
             cleaned[key] = value
     return cleaned
+
+
+class _BuildGuard:
+    """Values of the settings file left out of one ``SettingsV1()`` build.
+
+    ``_good_data_only`` checks each field on its own, so a value can still fail
+    the model build (a model validator, or a field that a migration fills).
+    ``SettingsV1.__init__`` then names the failing field here and builds again;
+    the file source leaves that field out. A field that keeps failing is
+    widened to its section, and finally to the whole file.
+    """
+
+    def __init__(self) -> None:
+        self.drops: dict[tuple[str, ...], str] = {}
+        self.reported: set[tuple[str, ...]] = set()
+        self.file_read = False
+
+    def apply(self, values: dict[str, Any]) -> None:
+        """Remove the dropped fields from the file's *values* (in place)."""
+        self.file_read = True
+        for path, reason in self.drops.items():
+            removed = False
+            if not path:
+                removed = bool(values)
+                values.clear()
+            else:
+                parent: Any = values
+                for key in path[:-1]:
+                    parent = parent.get(key) if isinstance(parent, dict) else None
+                if isinstance(parent, dict) and path[-1] in parent:
+                    del parent[path[-1]]
+                    removed = True
+            if removed and path not in self.reported:
+                self.reported.add(path)
+                what = repr(".".join(path)) if path else "every value"
+                _settings_warning(
+                    f"Could not use {what} from settings file ({reason}); "
+                    "using the default",
+                    path or ("*",),
+                )
+
+    def drop_failing(self, error: ValidationError) -> bool:
+        """Name the fields of the file behind *error*; False if nothing is left."""
+        added = False
+        for err in error.errors():
+            unit = _field_unit(SettingsV1, err["loc"])
+            while unit and unit in self.drops:
+                unit = unit[:-1]
+            if unit in self.drops:
+                continue
+            self.drops[unit] = err["msg"]
+            added = True
+        return added
+
+
+def _field_unit(cls: type[BaseModel], loc: tuple[int | str, ...]) -> tuple[str, ...]:
+    """The path of the field (or section) that a validation error location is in."""
+    unit: list[str] = []
+    model: type[BaseModel] | None = cls
+    for part in loc:
+        if model is None or not isinstance(part, str):
+            break
+        if part not in model.model_fields:
+            break
+        unit.append(part)
+        model = _model_annotation(model.model_fields[part])
+    return tuple(unit)
+
+
+_BUILD_GUARD: ContextVar[_BuildGuard | None] = ContextVar("_BUILD_GUARD", default=None)
+_MAX_BUILD_ATTEMPTS = 32
+
+
+def _keep_unreadable_copy(path: Path) -> Path | None:
+    """Copy an unreadable settings file aside; return the copy, or None.
+
+    The copy is ``<stem>.corrupt-<UTC time><suffix>`` beside *path*. An earlier
+    copy is never overwritten, and a file already copied is not copied again.
+    """
+    try:
+        data = path.read_bytes()
+        for earlier in sorted(path.parent.glob(f"{path.stem}.corrupt-*{path.suffix}")):
+            with contextlib.suppress(OSError):
+                if earlier.stat().st_size == len(data) and earlier.read_bytes() == data:
+                    return earlier
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        for n in range(100):
+            extra = f"-{n}" if n else ""
+            copy = path.with_name(f"{path.stem}.corrupt-{stamp}{extra}{path.suffix}")
+            try:
+                with open(copy, "xb") as f:
+                    f.write(data)
+            except FileExistsError:
+                continue
+            return copy
+    except OSError:
+        logger.exception("Could not copy the unreadable settings file %s", path)
+    return None
 
 
 def _default_widgets() -> set[str]:
@@ -736,6 +893,29 @@ class SettingsV1(BaseMMSettings):
     fallback_to_demo_config: bool = False
     """Load demo config if no config is found."""
 
+    def __init__(self, **values: Any) -> None:
+        """Build the settings; a stored value never stops the build.
+
+        A value of the settings file that fails the model build is left out (the
+        smallest field or section that does), with a warning, and the build is
+        retried. Errors from anything but the file are raised as before.
+        """
+        guard = _BuildGuard()
+        token = _BUILD_GUARD.set(guard)
+        try:
+            for _ in range(_MAX_BUILD_ATTEMPTS):
+                try:
+                    super().__init__(**values)
+                except ValidationError as e:
+                    if not guard.file_read or not guard.drop_failing(e):
+                        raise
+                    guard.file_read = False
+                else:
+                    return
+            super().__init__(**values)
+        finally:
+            _BUILD_GUARD.reset(token)
+
     @property
     def version_tuple(self) -> tuple[int, int, str]:
         """Return the version as a tuple of integers.
@@ -797,18 +977,216 @@ class SettingsV1(BaseMMSettings):
         """
         if TESTING or os.getenv("MMGUI_NO_SETTINGS"):  # pragma: no cover
             return
-        # write in another thread, so we don't block the main thread
-        thread = threading.Thread(target=self._write_settings)
-        thread.start()
+        # The text is made here, so a later change to the settings cannot mix
+        # into it; the file is written on the writer thread (see _SettingsWriter).
+        path = SETTINGS_FILE_NAME
+        try:
+            text = self._settings_json()
+        except Exception:
+            logger.exception("Could not serialize the settings; not saved")
+            return
+        seq = _WRITER.submit(path, text)
         if timeout:
-            thread.join(timeout)
+            _WRITER.wait(path, seq, timeout)
+
+    def _settings_json(self) -> str:
+        """The settings as written to the file (keys this version knows)."""
+        return self.model_dump_json(indent=2, exclude_defaults=True)
 
     def _write_settings(self) -> None:
-        json_str = self.model_dump_json(indent=2, exclude_defaults=True)
-        SETTINGS_FILE_NAME.write_text(json_str, errors="ignore")
+        """Write the settings now, on this thread: what ``flush`` does on its own."""
+        _WRITER.write_now(SETTINGS_FILE_NAME, self._settings_json())
 
 
 Settings = SettingsV1
+
+
+def _unknown_keys(
+    cls: type[BaseModel], data: dict[str, Any], path: tuple[str, ...] = ()
+) -> list[tuple[tuple[str, ...], Any]]:
+    """The ``(path, value)`` of every key in *data* that *cls* does not know.
+
+    Nested sections are searched as ``_good_data_only`` does; retired keys are
+    left out.
+    """
+    found: list[tuple[tuple[str, ...], Any]] = []
+    for key, value in data.items():
+        key_path = (*path, key)
+        if key_path in _RETIRED_KEYS:
+            continue
+        field = cls.model_fields.get(key)
+        if field is None:
+            found.append((key_path, value))
+        elif (section := _model_annotation(field)) is not None and isinstance(
+            value, dict
+        ):
+            found.extend(_unknown_keys(section, value, key_path))
+    return found
+
+
+def _with_unknown_keys(path: Path, text: str) -> str:
+    """Return *text* plus the keys of the file at *path* this version does not know.
+
+    So a file written by a newer version keeps that version's keys when an older
+    one rewrites it. With nothing to add, *text* is returned unchanged.
+    """
+    try:
+        on_disk = json.loads(path.read_text(errors="ignore"))
+    except (OSError, ValueError):
+        return text
+    if not isinstance(on_disk, dict):
+        return text
+    unknown = _unknown_keys(SettingsV1, on_disk)
+    if not unknown:
+        return text
+    merged = json.loads(text)
+    for key_path, value in unknown:
+        parent = merged
+        for key in key_path[:-1]:
+            parent = parent.setdefault(key, {})
+        parent[key_path[-1]] = value
+    return json.dumps(merged, indent=2, ensure_ascii=False)
+
+
+_REPLACE_ATTEMPTS = 10
+
+
+def _write_file_atomic(path: Path, text: str) -> None:
+    """Replace the file at *path* with *text*; never raises.
+
+    The text goes to a temporary file in the same directory, is flushed and
+    fsynced, and is then renamed over *path*, so *path* always holds either the
+    previous file or the new one in full. A failure is logged and leaves the
+    previous file as it was.
+    """
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        try:
+            text = _with_unknown_keys(path, text)
+        except Exception:
+            logger.exception("Could not merge unknown keys of %s; not kept", path)
+        # Same encoding and newline handling as Path.write_text, so the bytes
+        # written for a given text are those of the earlier in-place write.
+        with tmp.open("w", errors="ignore") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(_REPLACE_ATTEMPTS):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                # Windows: another process holds the file open for a moment
+                if attempt == _REPLACE_ATTEMPTS - 1:
+                    raise
+                time.sleep(0.02 * (attempt + 1))
+        if os.name == "posix":
+            with contextlib.suppress(OSError):
+                fd = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
+    except Exception:
+        logger.exception(
+            "Could not save the settings to %s; the previous file is unchanged", path
+        )
+        with contextlib.suppress(OSError):
+            tmp.unlink(missing_ok=True)
+
+
+class _SettingsWriter:
+    """Writes the settings file, one write at a time, newest text last.
+
+    ``submit`` queues a text and returns at once; one thread writes the queued
+    texts and ends when none is left (so interpreter exit waits for a pending
+    write, and no thread is left idle). Texts queued for the same file while a
+    write is running replace each other: only the newest is written. Every text
+    carries a sequence number, and a text older than one already written to its
+    file is never written.
+    """
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._io_lock = threading.Lock()
+        self._seq = 0
+        self._pending: dict[Path, tuple[int, str]] = {}
+        self._written: dict[Path, int] = {}
+        self._thread: threading.Thread | None = None
+        self._last_thread: threading.Thread | None = None
+
+    def submit(self, path: Path, text: str) -> int:
+        """Queue *text* for *path*; return its sequence number."""
+        with self._cond:
+            self._seq += 1
+            seq = self._seq
+            self._pending[path] = (seq, text)
+            if self._thread is not None:
+                return seq
+            thread = threading.Thread(target=self._run, name="pmm-settings-writer")
+            self._thread = self._last_thread = thread
+        try:
+            thread.start()
+        except RuntimeError:
+            # no new threads at interpreter shutdown: write on this thread
+            with self._cond:
+                self._last_thread = None
+            self._run()
+        return seq
+
+    def write_now(self, path: Path, text: str) -> None:
+        """Write *text* to *path* on this thread, after any write in progress."""
+        with self._cond:
+            self._seq += 1
+            seq = self._seq
+            if (pending := self._pending.get(path)) is not None and pending[0] < seq:
+                del self._pending[path]
+        self._write(path, seq, text)
+
+    def wait(self, path: Path, seq: int, timeout: float | None) -> bool:
+        """Wait until text *seq* (or a newer one) for *path* has been written."""
+        with self._cond:
+            return self._cond.wait_for(
+                lambda: self._written.get(path, 0) >= seq, timeout
+            )
+
+    def wait_idle(self, timeout: float | None) -> bool:
+        """Wait until nothing is queued and the writer thread has ended."""
+        with self._cond:
+            idle = self._cond.wait_for(
+                lambda: self._thread is None and not self._pending, timeout
+            )
+            thread = self._last_thread
+        if idle and thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
+            return not thread.is_alive()
+        return idle
+
+    def _write(self, path: Path, seq: int, text: str) -> None:
+        with self._io_lock:
+            try:
+                with self._cond:
+                    if self._written.get(path, 0) >= seq:
+                        return  # a newer text is already on disk
+                _write_file_atomic(path, text)
+            finally:
+                with self._cond:
+                    self._written[path] = max(self._written.get(path, 0), seq)
+                    self._cond.notify_all()
+
+    def _run(self) -> None:
+        while True:
+            with self._cond:
+                if not self._pending:
+                    self._thread = None
+                    self._cond.notify_all()
+                    return
+                path = next(iter(self._pending))
+                seq, text = self._pending.pop(path)
+            self._write(path, seq, text)
+
+
+_WRITER = _SettingsWriter()
 
 
 def reset_to_defaults() -> None:
@@ -816,5 +1194,7 @@ def reset_to_defaults() -> None:
     global _GLOBAL_SETTINGS
     if TESTING or os.getenv("MMGUI_NO_SETTINGS"):  # pragma: no cover
         return
+    # a write still queued must not bring the file back
+    _WRITER.wait_idle(timeout=10)
     SETTINGS_FILE_NAME.unlink(missing_ok=True)
     _GLOBAL_SETTINGS = SettingsV1()
