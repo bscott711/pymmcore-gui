@@ -38,6 +38,7 @@ import logging
 import os
 import queue
 import threading
+from collections.abc import Mapping
 from datetime import datetime
 from inspect import signature
 from pathlib import Path
@@ -64,6 +65,10 @@ logger = logging.getLogger(__name__)
 
 # Sidecar left in a store that received no frames (see ``_write_zero_frame_marker``).
 RUN_STATUS_NAME = ".run_status.json"
+
+# Sidecar holding the galvo scan record the run was acquired with (see
+# ``_write_galvo_sidecar``). Written once at sequence start, never rewritten.
+GALVO_SCAN_NAME = ".galvo_scan.json"
 
 
 class ZeroFrameSaveError(RuntimeError):
@@ -148,6 +153,7 @@ class AsyncWriter:
                 method(seq, meta)
             else:
                 method(seq)
+        self._write_galvo_sidecar(meta)
         self._ensure_thread()
 
     def frameReady(
@@ -313,6 +319,57 @@ class AsyncWriter:
         except Exception:
             logger.warning(
                 "could not write %s in %s", RUN_STATUS_NAME, store, exc_info=True
+            )
+            try:
+                part.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _write_galvo_sidecar(self, meta: object) -> None:
+        """Write ``<store>/.galvo_scan.json`` once from ``meta["extra"]["galvo_scan"]``.
+
+        Runs synchronously on the thread that calls ``sequenceStarted``: the MDA
+        relay thread that delivers the output handlers' signals (not the MDA
+        runner's thread). A lazily created spectral channel writer is started
+        from that channel's first ``frameReady``, so its sidecar is written then,
+        on the same relay thread. Either way it runs before this writer's drain
+        thread exists: one tiny write. Written exactly once and never
+        rewritten: the Argus backfill receiver reports a conflict for a file that
+        exists and differs. An existing sidecar is left as is (a warning if its
+        content differs from this run's record). Does nothing without the record
+        or a store directory; never raises.
+        """
+        if not isinstance(meta, Mapping):
+            return
+        extra = meta.get("extra")
+        if not isinstance(extra, Mapping):
+            return
+        record = extra.get("galvo_scan")
+        if not isinstance(record, dict):
+            return
+        store = self._store_dir()
+        if store is None:
+            return
+        target = store / GALVO_SCAN_NAME
+        part = store / (GALVO_SCAN_NAME + ".part")
+        try:
+            text = json.dumps(record, indent=2, sort_keys=True, allow_nan=False) + "\n"
+            if target.exists():
+                if target.read_text(encoding="utf-8") == text:
+                    logger.debug("%s already in %s; left as is", target.name, store)
+                else:
+                    logger.warning(
+                        "%s in %s differs from this run's galvo record; "
+                        "left as is (not overwritten)",
+                        target.name,
+                        store,
+                    )
+                return
+            part.write_text(text, encoding="utf-8")
+            os.replace(part, target)
+        except Exception:
+            logger.warning(
+                "could not write %s in %s", GALVO_SCAN_NAME, store, exc_info=True
             )
             try:
                 part.unlink(missing_ok=True)
