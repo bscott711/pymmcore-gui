@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 from pymmcore_gui._settings import GalvoSettingsV1, Settings
 from pymmcore_gui.asi_z_stack.common import HardwareConstants
 from pymmcore_gui.asi_z_stack.galvo_position import move_galvo_slice
+from pymmcore_gui.asi_z_stack.slice_calibration import slice_slope_um_per_deg
 
 if TYPE_CHECKING:
     from pymmcore_plus import CMMCorePlus
@@ -119,7 +120,7 @@ def restore_live_offset(mmc: CMMCorePlus, device: str | None = None) -> float | 
         mmc.setProperty(device, OFFSET_PROP, f"{deg:.6f}")
         position = move_galvo_slice(mmc, device, deg)
 
-        slope = HardwareConstants().slice_calibration_slope_um_per_deg or 100.0
+        slope = slice_slope_um_per_deg()
         mirror = "unreadable" if position is None else f"{position[1]:.4f} deg"
         logger.info(
             "Restored galvo Live offset on %r: %.4f deg (%.2f um); mirror read-back %s",

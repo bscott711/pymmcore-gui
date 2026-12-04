@@ -64,9 +64,6 @@ class HardwareConstants:
     # the bench/oscilloscope for the actual shutter in use.
     shutter_open_settle_ms: float = 10.0
 
-    # Extended parameters for SPIM Z-stack calculations
-    slice_calibration_slope_um_per_deg: float = 100.0
-
     # Galvo slice-timing defaults. ``delay_before_side_ms``/``delay_before_repeat_ms``
     # are confirmed against the ``microscope-control`` sibling repo's
     # validated-working ``CustomPLogicMDAEngine`` (HEAD commit 5f5f573,

@@ -149,6 +149,19 @@ def test_restore_writes_property_moves_mirror_and_logs(
     assert "read-back -0.2600 deg" in msg
 
 
+def test_restore_logs_microns_at_the_stored_slope(
+    settings: Settings, caplog: pytest.LogCaptureFixture
+) -> None:
+    settings.galvo.slice_calibration.slope_um_per_deg = 90.73
+    save_live_offset_deg(-0.26)
+    _fake, core = _core()
+    with caplog.at_level(logging.INFO, logger=LOGGER):
+        restore_live_offset(core)
+    msg = " ".join(r.getMessage() for r in caplog.records if r.name == LOGGER)
+    assert f"{-0.26 * 90.73:.2f} um" in msg
+    assert "-26.00 um" not in msg
+
+
 def test_restore_uses_the_default_when_nothing_was_saved(settings: Settings) -> None:
     fake, core = _core()
     assert restore_live_offset(core) == pytest.approx(-0.26)

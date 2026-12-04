@@ -14,9 +14,11 @@ rather than the old direct ``core.startSequenceAcquisition``/
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import time
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock, call
 
 import numpy as np
@@ -24,7 +26,7 @@ import pytest
 import useq
 from useq._mda_event import Channel as EventChannel
 
-from pymmcore_gui._settings import SpimTimingSettingsV1
+from pymmcore_gui._settings import SliceCalibrationV1, SpimTimingSettingsV1
 from pymmcore_gui.asi_z_stack import engine as engine_module
 from pymmcore_gui.asi_z_stack.camera_handoff import CameraHandoffSnapshot
 from pymmcore_gui.asi_z_stack.common import HardwareConstants
@@ -33,6 +35,12 @@ from pymmcore_gui.asi_z_stack.engine import (
     ASIStationaryTriggerEngine,
     _ASITriggerEngineBase,
 )
+from pymmcore_gui.asi_z_stack.slice_calibration import (
+    UNKNOWN_SLICE_METHOD,
+    is_nominal,
+    slice_calibration,
+    slice_slope_um_per_deg,
+)
 from pymmcore_gui.asi_z_stack.spim_timing import compute_slice_timing
 from pymmcore_gui.asi_z_stack.worker_pool import WorkerDiedError
 
@@ -40,6 +48,8 @@ if TYPE_CHECKING:
     from collections.abc import Generator
 
     from pymmcore_plus.metadata import FrameMetaV1
+
+    from pymmcore_gui._settings import Settings
 
 
 def _make_engine(
@@ -560,7 +570,7 @@ def test_setup_sequence_honors_z_stack_mode(
     core, engine = _setup_spim_engine(monkeypatch, focus_um=focus)
     engine.setup_sequence(useq.MDASequence(z_plan=z_plan))
 
-    slope = engine.hw.slice_calibration_slope_um_per_deg
+    slope = slice_slope_um_per_deg()
     assert _galvo_value(core, "SingleAxisYOffset(deg)") == pytest.approx(
         0.1234 + offset_um / slope, abs=1e-4
     )
@@ -757,6 +767,442 @@ def test_setup_sequence_rejects_unreachable_top_bottom(
     with pytest.raises(ValueError, match="outside the galvo's reach"):
         engine.setup_sequence(seq)
     core.setProperty.assert_not_called()
+
+
+# --- slice slope: one persisted setting, read once per run ---
+
+MEASURED_SLOPE = 90.73
+
+_RECORD_KEYS = {
+    "format",
+    "galvo_label",
+    "slope_um_per_deg",
+    "slope_uncertainty_um_per_deg",
+    "slope_method",
+    "slope_measured_at",
+    "amplitude_deg",
+    "offset_deg",
+    "live_offset_deg",
+    "nominal_step_um",
+    "num_slices",
+    "stationary",
+}
+
+
+def _unreachable_top_bottom() -> useq.MDASequence:
+    return useq.MDASequence(z_plan=useq.ZTopBottom(top=500, bottom=490, step=1))
+
+
+def test_default_slope_writes_the_unchanged_card_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With default settings a 30 um range is 0.3 deg: the nominal 100 um/deg."""
+    core, engine = _setup_spim_engine(monkeypatch)
+    engine.setup_sequence(useq.MDASequence(z_plan=useq.ZRangeAround(range=30, step=1)))
+
+    writes = {
+        c.args[1]: c.args[2]
+        for c in core.setProperty.call_args_list
+        if c.args[0] == "Scanner:AB:33"
+    }
+    assert writes["SingleAxisYAmplitude(deg)"] == "0.3000"
+    assert writes["SingleAxisYOffset(deg)"] == "0.1234"
+    assert slice_calibration().method == "nominal, never measured"
+    assert is_nominal()
+
+
+def test_the_default_slope_still_names_microns_in_the_reach_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core, engine = _setup_spim_engine(monkeypatch)
+    core.hasPropertyLimits.return_value = True
+    core.getPropertyLowerLimit.return_value = -1.0
+    core.getPropertyUpperLimit.return_value = 1.0
+
+    with pytest.raises(ValueError, match="outside the galvo's reach") as err:
+        engine.setup_sequence(_unreachable_top_bottom())
+    # the galvo covers (lo - live) * 100 um; live is 0.1234 deg
+    assert f"{(-1.0 - 0.1234) * 100.0:+.2f}" in str(err.value)
+
+
+def test_engine_follows_the_slope_setting(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    """The amplitude, the reach error and the record all use the stored slope."""
+    settings.galvo.slice_calibration.slope_um_per_deg = MEASURED_SLOPE
+    core, engine = _setup_spim_engine(monkeypatch)
+
+    engine.setup_sequence(useq.MDASequence(z_plan=useq.ZRangeAround(range=30, step=1)))
+    assert _galvo_value(core, "SingleAxisYAmplitude(deg)") == pytest.approx(
+        30 / MEASURED_SLOPE, abs=1e-4
+    )
+    assert f"{30 / MEASURED_SLOPE:.4f}" == "0.3307"
+    assert engine._galvo_record is not None
+    assert engine._galvo_record["slope_um_per_deg"] == MEASURED_SLOPE
+
+    core.setProperty.reset_mock()
+    core.hasPropertyLimits.return_value = True
+    core.getPropertyLowerLimit.return_value = -1.0
+    core.getPropertyUpperLimit.return_value = 1.0
+    with pytest.raises(ValueError, match="outside the galvo's reach") as err:
+        engine.setup_sequence(_unreachable_top_bottom())
+    msg = str(err.value)
+    assert f"{(-1.0 - 0.1234) * MEASURED_SLOPE:+.2f}" in msg
+    assert f"{(1.0 - 0.1234) * MEASURED_SLOPE:+.2f}" in msg
+    assert f"{(-1.0 - 0.1234) * 100.0:+.2f}" not in msg
+
+
+def _measured_cal(**kw: Any) -> SliceCalibrationV1:
+    fields: dict[str, Any] = {
+        "slope_um_per_deg": MEASURED_SLOPE,
+        "uncertainty_um_per_deg": 0.4,
+        "measured_at": "2026-12-01T10:00:00+00:00",
+        "method": "bead stack",
+    }
+    fields.update(kw)
+    return SliceCalibrationV1(**fields)
+
+
+def test_one_slope_per_run(monkeypatch: pytest.MonkeyPatch, settings: Settings) -> None:
+    """The record is read once in setup_sequence; a later change is not recorded."""
+    settings.galvo.slice_calibration = _measured_cal()
+    core, engine = _setup_spim_engine(monkeypatch)
+    summary: dict[str, Any] = {}
+    monkeypatch.setattr(
+        engine_module, "summary_metadata", MagicMock(return_value=summary)
+    )
+    reads = MagicMock(side_effect=[_measured_cal(), SliceCalibrationV1()])
+    monkeypatch.setattr(engine_module, "slice_calibration", reads)
+
+    engine.setup_sequence(useq.MDASequence(z_plan=useq.ZRangeAround(range=30, step=1)))
+
+    assert reads.call_count == 1
+    assert not hasattr(engine_module, "slice_slope_um_per_deg")  # no second read
+    assert _galvo_value(core, "SingleAxisYAmplitude(deg)") == pytest.approx(
+        30 / MEASURED_SLOPE, abs=1e-4
+    )
+    assert summary["extra"]["galvo_scan"]["slope_um_per_deg"] == MEASURED_SLOPE
+
+    # a change after the run started does not touch what that run recorded
+    settings.galvo.slice_calibration.slope_um_per_deg = 50.0
+    assert engine._galvo_record is not None
+    assert engine._galvo_record["slope_um_per_deg"] == MEASURED_SLOPE
+    assert summary["extra"]["galvo_scan"]["slope_um_per_deg"] == MEASURED_SLOPE
+
+
+@pytest.mark.parametrize("engine_kind", ["spim", "stationary"])
+def test_a_save_during_setup_cannot_split_slope_and_provenance(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings, engine_kind: str
+) -> None:
+    """A calibration saved right after the engine's read changes nothing of the run.
+
+    The slope, the amplitude and the provenance all come from the one record
+    read, so the record never pairs one save's slope with another's method.
+    """
+    settings.galvo.slice_calibration = _measured_cal()
+    engine: _ASITriggerEngineBase
+    if engine_kind == "spim":
+        core, engine = _setup_spim_engine(monkeypatch)
+    else:
+        core, engine = _setup_stationary_engine(monkeypatch)
+
+    def read_then_save() -> SliceCalibrationV1:
+        cal = slice_calibration()
+        settings.galvo.slice_calibration = SliceCalibrationV1()  # a reset lands
+        return cal
+
+    monkeypatch.setattr(engine_module, "slice_calibration", read_then_save)
+    engine.setup_sequence(useq.MDASequence(z_plan=useq.ZRangeAround(range=30, step=1)))
+
+    record = engine._galvo_record
+    assert record is not None
+    assert record["slope_um_per_deg"] == MEASURED_SLOPE
+    assert record["slope_method"] == "bead stack"
+    assert record["slope_uncertainty_um_per_deg"] == 0.4
+    if engine_kind == "spim":
+        assert _galvo_value(core, "SingleAxisYAmplitude(deg)") == pytest.approx(
+            30 / MEASURED_SLOPE, abs=1e-4
+        )
+
+
+def test_a_nan_live_offset_still_gives_a_strict_json_record(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    """Non-finite numbers are stored as None so the sidecar can still be written."""
+    settings.galvo.slice_calibration = _measured_cal(uncertainty_um_per_deg=math.nan)
+    core, engine = _setup_spim_engine(monkeypatch)
+    core.getProperty.return_value = "nan"  # the card's Live offset reads NaN
+    summary: dict[str, Any] = {}
+    monkeypatch.setattr(
+        engine_module, "summary_metadata", MagicMock(return_value=summary)
+    )
+
+    engine.setup_sequence(useq.MDASequence(z_plan=useq.ZRangeAround(range=30, step=1)))
+
+    record = summary["extra"]["galvo_scan"]
+    assert set(record) == _RECORD_KEYS
+    assert record["live_offset_deg"] is None
+    assert record["offset_deg"] is None
+    assert record["amplitude_deg"] == 0.3307
+    assert record["slope_uncertainty_um_per_deg"] is None
+    assert record["slope_method"] == "bead stack"
+    json.dumps(record, allow_nan=False)
+
+
+def test_galvo_record_keys_types_and_written_values(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    cal = settings.galvo.slice_calibration
+    cal.slope_um_per_deg = MEASURED_SLOPE
+    cal.uncertainty_um_per_deg = 0.4
+    cal.measured_at = "2026-12-01T10:00:00+00:00"
+    cal.method = "bead stack"
+    core, engine = _setup_spim_engine(monkeypatch)
+    summary: dict[str, Any] = {}
+    monkeypatch.setattr(
+        engine_module, "summary_metadata", MagicMock(return_value=summary)
+    )
+
+    engine.setup_sequence(
+        useq.MDASequence(z_plan=useq.ZRangeAround(range=30, step=1, go_up=False))
+    )
+
+    record = summary["extra"]["galvo_scan"]
+    assert set(record) == _RECORD_KEYS
+    assert record["format"] == 1
+    assert record["galvo_label"] == "Scanner:AB:33"
+    assert record["slope_um_per_deg"] == MEASURED_SLOPE
+    assert record["slope_uncertainty_um_per_deg"] == 0.4
+    assert record["slope_method"] == "bead stack"
+    assert record["slope_measured_at"] == "2026-12-01T10:00:00+00:00"
+    # the record holds exactly what was written to the card, after .4f
+    amp = [
+        c.args[2]
+        for c in core.setProperty.call_args_list
+        if c.args[:2] == ("Scanner:AB:33", "SingleAxisYAmplitude(deg)")
+    ][-1]
+    off = [
+        c.args[2]
+        for c in core.setProperty.call_args_list
+        if c.args[:2] == ("Scanner:AB:33", "SingleAxisYOffset(deg)")
+    ][-1]
+    assert record["amplitude_deg"] == float(amp)
+    assert record["offset_deg"] == float(off)
+    assert record["amplitude_deg"] < 0  # go_up=False sweeps downward
+    assert record["live_offset_deg"] == 0.1234
+    assert record["nominal_step_um"] == -1.0
+    assert record["num_slices"] == 31
+    assert record["stationary"] is False
+    for key, kind in (
+        ("format", int),
+        ("galvo_label", str),
+        ("slope_um_per_deg", float),
+        ("slope_method", str),
+        ("slope_measured_at", str),
+        ("amplitude_deg", float),
+        ("offset_deg", float),
+        ("live_offset_deg", float),
+        ("nominal_step_um", float),
+        ("num_slices", int),
+        ("stationary", bool),
+    ):
+        assert isinstance(record[key], kind), key
+    json.dumps(record)
+
+
+def test_galvo_record_without_a_z_plan(monkeypatch: pytest.MonkeyPatch) -> None:
+    _core, engine = _setup_spim_engine(monkeypatch)
+    summary: dict[str, Any] = {}
+    monkeypatch.setattr(
+        engine_module, "summary_metadata", MagicMock(return_value=summary)
+    )
+
+    engine.setup_sequence(useq.MDASequence())
+
+    record = summary["extra"]["galvo_scan"]
+    assert record["amplitude_deg"] == 0.0
+    assert record["offset_deg"] == 0.1234
+    assert record["nominal_step_um"] == 0.0
+    assert record["num_slices"] == 1
+    assert record["slope_method"] == "nominal, never measured"
+    assert record["slope_uncertainty_um_per_deg"] is None
+    assert record["slope_measured_at"] == ""
+    json.dumps(record)
+
+
+def test_galvo_record_tolerates_a_missing_or_odd_summary(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _core, engine = _setup_spim_engine(monkeypatch)  # summary_metadata -> None
+    assert engine.setup_sequence(useq.MDASequence()) is None
+    assert engine._galvo_record is not None
+
+    odd: dict[str, Any] = {"extra": 5}
+    monkeypatch.setattr(engine_module, "summary_metadata", MagicMock(return_value=odd))
+    assert engine.setup_sequence(useq.MDASequence()) is odd
+    assert odd == {"extra": 5}
+
+    keep: dict[str, Any] = {"extra": {"other": 1}}
+    monkeypatch.setattr(engine_module, "summary_metadata", MagicMock(return_value=keep))
+    engine.setup_sequence(useq.MDASequence())
+    assert keep["extra"]["other"] == 1
+    assert keep["extra"]["galvo_scan"]["format"] == 1
+
+
+def test_a_failing_record_never_fails_the_acquisition(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    core, engine = _setup_spim_engine(monkeypatch)
+    summary: dict[str, Any] = {}
+    monkeypatch.setattr(
+        engine_module, "summary_metadata", MagicMock(return_value=summary)
+    )
+    monkeypatch.setattr(
+        engine_module, "_build_galvo_record", MagicMock(side_effect=ValueError("bad"))
+    )
+    with caplog.at_level(logging.WARNING, logger=engine_module.logger.name):
+        engine.setup_sequence(
+            useq.MDASequence(z_plan=useq.ZRangeAround(range=30, step=1))
+        )
+
+    assert _galvo_value(core, "SingleAxisYAmplitude(deg)") == pytest.approx(0.3)
+    assert "galvo_scan" not in summary.get("extra", {})
+    assert engine._galvo_record is None
+    assert any("galvo_scan record" in r.getMessage() for r in caplog.records)
+
+
+def test_setup_sequence_resets_the_record_and_logs_the_slope(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    _core, engine = _setup_spim_engine(monkeypatch)
+    engine._galvo_record = {"stale": True}
+    with caplog.at_level(logging.INFO, logger=engine_module.logger.name):
+        engine.setup_sequence(useq.MDASequence())
+    assert engine._galvo_record is not None
+    assert "stale" not in engine._galvo_record
+    assert any(
+        "slice slope 100.0000 um/deg" in r.getMessage()
+        and "nominal, never measured" in r.getMessage()
+        and "measured_at: never" in r.getMessage()
+        for r in caplog.records
+    )
+
+
+def test_a_bad_stored_slope_is_recorded_as_nominal(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    settings.galvo.slice_calibration.slope_um_per_deg = 0.0
+    settings.galvo.slice_calibration.method = "bead stack"
+    settings.galvo.slice_calibration.measured_at = "2026-12-01"
+    core, engine = _setup_spim_engine(monkeypatch)
+    engine.setup_sequence(useq.MDASequence(z_plan=useq.ZRangeAround(range=30, step=1)))
+
+    assert _galvo_value(core, "SingleAxisYAmplitude(deg)") == pytest.approx(0.3)
+    record = engine._galvo_record
+    assert record is not None
+    assert record["slope_um_per_deg"] == 100.0
+    assert record["slope_method"] == "nominal, never measured"
+    assert record["slope_measured_at"] == ""
+
+
+def _slope_log_lines(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [
+        r.getMessage()
+        for r in caplog.records
+        if r.getMessage().startswith("Galvo slice slope ")
+    ]
+
+
+def test_a_bad_stored_slope_is_logged_as_nominal(
+    monkeypatch: pytest.MonkeyPatch,
+    settings: Settings,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The run log names the provenance of the slope used, not the stored one."""
+    settings.galvo.slice_calibration = _measured_cal()
+    settings.galvo.slice_calibration.slope_um_per_deg = 0.0
+    _core, engine = _setup_spim_engine(monkeypatch)
+    with caplog.at_level(logging.INFO, logger=engine_module.logger.name):
+        engine.setup_sequence(
+            useq.MDASequence(z_plan=useq.ZRangeAround(range=30, step=1))
+        )
+    lines = _slope_log_lines(caplog)
+    assert len(lines) == 1
+    assert "100.0000 um/deg" in lines[0]
+    assert "method: nominal, never measured;" in lines[0]
+    assert "measured_at: never" in lines[0]
+    assert "bead stack" not in lines[0]
+
+
+@pytest.mark.parametrize("engine_kind", ["spim", "stationary"])
+def test_a_slope_without_provenance_is_recorded_and_logged_as_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+    settings: Settings,
+    caplog: pytest.LogCaptureFixture,
+    engine_kind: str,
+) -> None:
+    """A stored slope with the nominal method (a hand edit) is used, not nominal."""
+    settings.galvo.slice_calibration = SliceCalibrationV1(
+        slope_um_per_deg=MEASURED_SLOPE
+    )
+    engine: _ASITriggerEngineBase
+    if engine_kind == "spim":
+        _core, engine = _setup_spim_engine(monkeypatch)
+    else:
+        _core, engine = _setup_stationary_engine(monkeypatch)
+    with caplog.at_level(logging.INFO, logger=engine_module.logger.name):
+        engine.setup_sequence(
+            useq.MDASequence(z_plan=useq.ZRangeAround(range=30, step=1))
+        )
+    record = engine._galvo_record
+    assert record is not None
+    assert record["slope_um_per_deg"] == MEASURED_SLOPE
+    assert record["slope_method"] == UNKNOWN_SLICE_METHOD
+    if engine_kind == "spim":
+        lines = _slope_log_lines(caplog)
+        assert len(lines) == 1
+        assert f"method: {UNKNOWN_SLICE_METHOD};" in lines[0]
+
+
+def test_stationary_engine_records_a_bad_stored_slope_as_nominal(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    settings.galvo.slice_calibration = _measured_cal(sample="beads")
+    settings.galvo.slice_calibration.slope_um_per_deg = 0.0
+    _core, engine = _setup_stationary_engine(monkeypatch)
+    engine.setup_sequence(useq.MDASequence(z_plan=useq.ZRangeAround(range=4, step=1)))
+
+    record = engine._galvo_record
+    assert record is not None
+    assert record["stationary"] is True
+    assert record["slope_um_per_deg"] == 100.0
+    assert record["slope_method"] == "nominal, never measured"
+    assert record["slope_uncertainty_um_per_deg"] is None
+    assert record["slope_measured_at"] == ""
+
+
+def test_stationary_engine_records_a_stationary_galvo(
+    monkeypatch: pytest.MonkeyPatch, settings: Settings
+) -> None:
+    settings.galvo.slice_calibration.slope_um_per_deg = MEASURED_SLOPE
+    _core, engine = _setup_stationary_engine(monkeypatch)
+    summary: dict[str, Any] = {}
+    monkeypatch.setattr(
+        engine_module, "summary_metadata", MagicMock(return_value=summary)
+    )
+
+    engine.setup_sequence(useq.MDASequence(z_plan=useq.ZRangeAround(range=4, step=1)))
+
+    record = summary["extra"]["galvo_scan"]
+    assert set(record) == _RECORD_KEYS
+    assert record["stationary"] is True
+    assert record["amplitude_deg"] == 0.0001
+    assert record["offset_deg"] == 0.1234
+    assert record["live_offset_deg"] == 0.1234
+    assert record["nominal_step_um"] == 0.0
+    assert record["num_slices"] == 5
+    assert record["slope_um_per_deg"] == MEASURED_SLOPE
+    json.dumps(record)
 
 
 def test_exec_event_sets_per_slice_z_pos() -> None:
