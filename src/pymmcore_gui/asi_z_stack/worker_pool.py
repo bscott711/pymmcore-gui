@@ -62,6 +62,14 @@ if TYPE_CHECKING:
     # base type in typeshed -- Any is the pragmatic cross-platform choice.
     Connection = Any
 
+#: :meth:`CameraWorkerPool.iter_frames`'s default stall guard, in seconds.
+#: The engine and the worker service pass the same value.
+DEFAULT_STALL_TIMEOUT_S = 5.0
+
+#: How long a worker whose pipe has closed is given to exit, so its exit code
+#: can go into the :class:`WorkerDiedError`.
+_DEAD_WORKER_JOIN_TIMEOUT_S = 0.5
+
 
 def _worker_log_file(camera_label: str) -> str:
     """Compute a per-worker sibling of the main process's pymmcore-plus logfile.
@@ -237,6 +245,42 @@ class CameraWorkerHandle:
         is_alive = getattr(process, "is_alive", None)
         return is_alive is not None and not is_alive()
 
+    def died_error(self) -> WorkerDiedError:
+        """The :class:`WorkerDiedError` for this worker, after a short join.
+
+        Used when the pipe reads as closed (``EOFError``/``OSError``): the
+        process is gone or going, and its sentinel may not be ready yet. The
+        bounded join lets the exit code be collected.
+        """
+        process = self.process
+        join = getattr(process, "join", None)
+        if join is not None:
+            with contextlib.suppress(Exception):
+                join(timeout=_DEAD_WORKER_JOIN_TIMEOUT_S)
+        return WorkerDiedError(self.camera_label, getattr(process, "exitcode", None))
+
+    def recv(self) -> Any:
+        """Receive one message; a closed pipe raises :class:`WorkerDiedError`.
+
+        When a worker dies, its pipe end reads EOF at the same moment its
+        sentinel becomes ready, and ``mp_wait`` lists the pipe first, so the
+        bare ``EOFError`` would otherwise reach the caller with no camera
+        label or exit code.
+        """
+        assert self.conn is not None
+        try:
+            return self.conn.recv()
+        except (EOFError, OSError) as err:
+            raise self.died_error() from err
+
+    def _poll(self, timeout: float) -> bool:
+        """``conn.poll`` that reports a closed pipe as :class:`WorkerDiedError`."""
+        assert self.conn is not None
+        try:
+            return bool(self.conn.poll(timeout))
+        except (EOFError, OSError) as err:
+            raise self.died_error() from err
+
     def spawn(self, ctx: SpawnContext) -> None:
         """Create this worker's shared memory and pipe, then start its process.
 
@@ -349,12 +393,12 @@ class CameraWorkerHandle:
         """
         assert self.conn is not None
         self.conn.send(SetPropertiesCmd(self.camera_label, values))
-        if not self.conn.poll(timeout):
+        if not self._poll(timeout):
             raise TimeoutError(
                 f"{self.camera_label} did not respond to a property request "
                 f"within {timeout:.1f}s"
             )
-        msg = self.conn.recv()
+        msg = self.recv()
         if not isinstance(msg, PropertiesSetMsg):
             raise RuntimeError(
                 f"{self.camera_label}: unexpected reply to property request: {msg!r}"
@@ -363,13 +407,12 @@ class CameraWorkerHandle:
             raise RuntimeError(f"{self.camera_label}: {msg.error}")
 
     def _recv_roi(self, timeout: float) -> tuple[int, int, int, int]:
-        assert self.conn is not None
-        if not self.conn.poll(timeout):
+        if not self._poll(timeout):
             raise TimeoutError(
                 f"{self.camera_label} did not respond to an ROI request "
                 f"within {timeout:.1f}s"
             )
-        msg = self.conn.recv()
+        msg = self.recv()
         if not isinstance(msg, RoiMsg):
             raise RuntimeError(
                 f"{self.camera_label}: unexpected reply to ROI request: {msg!r}"
@@ -512,7 +555,7 @@ class CameraWorkerPool:
         self._worker_for(camera_label).set_properties(values, timeout)
 
     def iter_frames(
-        self, stall_timeout_s: float = 5.0
+        self, stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S
     ) -> Iterator[tuple[str, int, np.ndarray, dict[str, Any], int]]:
         """Yield frames from every armed worker as they arrive, interleaved.
 
@@ -562,7 +605,7 @@ class CameraWorkerPool:
                     dead = sentinel_map[obj]
                     raise WorkerDiedError(dead.camera_label, dead.process.exitcode)  # type: ignore[union-attr]
                 worker = conn_map[obj]
-                msg = worker.conn.recv()  # type: ignore[union-attr]
+                msg = worker.recv()
                 if isinstance(msg, FrameMsg):
                     img = worker.read_frame(
                         msg.slot_index, msg.nbytes, msg.height, msg.width
@@ -683,14 +726,22 @@ class CameraWorkerPool:
                     worker.process.terminate()
                     worker.process.join(timeout=5.0)
             if worker.shm is not None:
-                try:
-                    worker.shm.close()
-                except FileNotFoundError:
-                    pass
-                try:
-                    worker.shm.unlink()
-                except FileNotFoundError:
-                    pass
+                # One worker's failure (e.g. a BufferError while a frame view
+                # is still exported) must not skip the remaining workers.
+                for name, step in (
+                    ("close", worker.shm.close),
+                    ("unlink", worker.shm.unlink),
+                ):
+                    try:
+                        step()
+                    except FileNotFoundError:
+                        pass
+                    except Exception:
+                        _pymmcore_plus_logger.error(
+                            f"Could not {name} shared memory of "
+                            f"{worker.camera_label}'s camera worker.",
+                            exc_info=True,
+                        )
 
     def _wait_for_all(self, expected: type, timeout: float) -> None:
         """Block until every worker has sent an *expected*-type message.
@@ -723,7 +774,7 @@ class CameraWorkerPool:
                     dead = sentinel_map[obj]
                     raise WorkerDiedError(dead.camera_label, dead.process.exitcode)  # type: ignore[union-attr]
                 worker = conn_map[obj]
-                msg = worker.conn.recv()  # type: ignore[union-attr]
+                msg = worker.recv()
                 if isinstance(msg, ErrorMsg):
                     raise _worker_error(msg)
                 if isinstance(msg, expected):
