@@ -2,16 +2,62 @@
 
 from __future__ import annotations
 
+import logging
 from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from pymmcore_gui._qt.QtCore import QObject, Qt
+
 from ._action_info import ActionInfo, ActionKey
 
 if TYPE_CHECKING:
+    import numpy as np
     from pymmcore_plus import CMMCorePlus
 
+    from pymmcore_gui.asi_z_stack.camera_worker_service import CameraWorkerService
+
     from ._core_qaction import QCoreAction
+
+logger = logging.getLogger(__name__)
+
+#: True while the laser(s) this module opened for a worker-camera Live are still
+#: open: set once ``svc.start_live()`` succeeds, cleared by whatever closes them
+#: (the Live button, a Live that ended on its own, a config reload) or hands them
+#: over (a Snap from Live, an MDA taking the cameras). GUI thread only.
+_live_lasers_open = False
+
+
+class LiveLasersNotClosedError(RuntimeError):
+    """The laser(s) opened for Live could not be closed after Live ended."""
+
+    #: Keep the notification on screen: the sample may still be lit.
+    persistent_notice = True
+
+
+def _close_live_lasers(context: str) -> None:
+    """Close the laser(s) Live opened (``close_all_lasers``). Never raises.
+
+    A failure is logged with its traceback and reported as a sticky
+    notification instead of raised into Qt.
+    """
+    global _live_lasers_open
+    from pymmcore_gui._exceptions import report_background_exception
+    from pymmcore_gui.asi_z_stack.asi_controller import close_all_lasers
+
+    _live_lasers_open = False
+    try:
+        close_all_lasers()
+    except Exception as exc:
+        logger.exception("Could not close the laser(s) opened for Live (%s).", context)
+        err = LiveLasersNotClosedError(
+            f"Could not close the laser(s) opened for Live ({context}); "
+            f"they may still be on: {exc}"
+        )
+        err.__cause__ = exc
+        report_background_exception(err, "Live lasers")
+    else:
+        logger.info("Closed the laser(s) opened for Live (%s).", context)
 
 
 # ######################## Functions acting on the Core #########################
@@ -45,11 +91,7 @@ def snap_image(action: QCoreAction, checked: bool) -> None:
         # no camera loaded to act on. svc.snap() is synchronous (matches
         # today's blocking Snap UX) and emits svc.frameReady per frame as it
         # arrives, which NDVViewersManager is already listening for.
-        open_selected_lasers()
-        try:
-            svc.snap()
-        finally:
-            close_selected_lasers()
+        worker_snap_with_lasers(svc)
         return
 
     if mmc.isSequenceRunning():
@@ -61,8 +103,52 @@ def snap_image(action: QCoreAction, checked: bool) -> None:
         close_selected_lasers()
 
 
+def worker_snap_with_lasers(svc: CameraWorkerService) -> dict[str, np.ndarray]:
+    """``svc.snap()`` with the selected laser(s) open for the exposure.
+
+    Used by the toolbar's Snap and CRISPy's snap provider. Decides before any
+    laser write whether *svc* can snap now: while an MDA holds the cameras, or
+    while the service has no pool (spawning, shut down), it refuses exactly as
+    ``svc.snap()`` does and no laser output is touched -- mid-run, the selected
+    laser is the run's own channel, and closing it would leave it off for the
+    rest of a one-channel run.
+    """
+    global _live_lasers_open
+    from pymmcore_gui.asi_z_stack.asi_controller import (
+        close_selected_lasers,
+        open_selected_lasers,
+    )
+    from pymmcore_gui.asi_z_stack.camera_worker_service import (
+        CameraWorkerServiceState,
+    )
+
+    state = svc.state
+    if state is CameraWorkerServiceState.MDA:
+        # Same checks, same order and same error as CameraWorkerService.snap.
+        # Raised here rather than by calling svc.snap(): if the MDA ended in
+        # between, that call would snap with the lasers off.
+        svc.check_workers_alive()
+        raise RuntimeError("Cannot Snap while an MDA is running.")
+    if state in (
+        CameraWorkerServiceState.SPAWNING,
+        CameraWorkerServiceState.INACTIVE,
+    ):
+        return svc.snap()  # refuses: no pool to snap with
+    if state is CameraWorkerServiceState.LIVE:
+        # svc.snap() stops Live and the close below ends this exposure, as
+        # before; the Live-ended listener must not close the lasers again
+        # while (or after) this Snap uses them.
+        _live_lasers_open = False
+    open_selected_lasers()
+    try:
+        return svc.snap()
+    finally:
+        close_selected_lasers()
+
+
 def toggle_live(action: QCoreAction, checked: bool) -> None:
     """Start or stop live mode, firing the selected laser(s) while live."""
+    global _live_lasers_open
     from pymmcore_gui.asi_z_stack import asi_controller
     from pymmcore_gui.asi_z_stack.asi_controller import (
         close_all_lasers,
@@ -85,10 +171,18 @@ def toggle_live(action: QCoreAction, checked: bool) -> None:
         # for worker-owned cameras.
         if svc.state is CameraWorkerServiceState.LIVE:
             svc.stop_live()
+            # This close is the one for this Live: the Live-ended listener
+            # (see _LiveLaserGuard) must not repeat it.
+            _live_lasers_open = False
             close_all_lasers()
         elif svc.state is CameraWorkerServiceState.IDLE:
             open_selected_lasers()
-            svc.start_live()
+            try:
+                svc.start_live()
+            except BaseException:
+                _close_live_lasers("Live failed to start")
+                raise
+            _live_lasers_open = True
         else:
             # SPAWNING or MDA -- not ready for Live right now.
             action.setChecked(False)
@@ -173,6 +267,74 @@ def _init_snap_image(action: QCoreAction) -> None:
     _on_load()
 
 
+class _LiveLaserGuard(QObject):
+    """Closes the laser(s) opened for Live when Live ends without the Live button.
+
+    Live ends on its own when the drain thread stops (stall, worker death,
+    commit exhaustion), when ``shutdown()`` runs, or when an MDA or a Snap takes
+    the cameras. The service then emits ``liveErrored`` and/or
+    ``liveStateChanged(False)`` from its drain thread. Both are connected
+    queued, so the close runs on the GUI thread (this object's thread), the
+    same thread as the Live button's own close, never on the drain thread.
+
+    Lives as a child of the Live action and follows the active service across
+    config reloads (:meth:`follow`).
+    """
+
+    def __init__(self, action: QCoreAction) -> None:
+        super().__init__(action)
+        self._mmc = action.mmc
+        self._service: CameraWorkerService | None = None
+
+    def follow(self, svc: CameraWorkerService | None) -> None:
+        """Listen to *svc*'s Live-ended signals instead of the previous service's."""
+        if svc is self._service:
+            return
+        if (old := self._service) is not None:
+            with suppress(RuntimeError, TypeError):
+                old.liveStateChanged.disconnect(self._on_live_state_changed)
+            with suppress(RuntimeError, TypeError):
+                old.liveErrored.disconnect(self._on_live_errored)
+        self._service = svc
+        if svc is None:
+            return
+        # Queued even for a same-thread emit: the slot always runs later, on
+        # the GUI thread, after the caller has updated _live_lasers_open.
+        # (PyQt6's stubs omit connect's connection-type argument.)
+        queued = Qt.ConnectionType.QueuedConnection
+        svc.liveStateChanged.connect(self._on_live_state_changed, queued)  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]
+        svc.liveErrored.connect(self._on_live_errored, queued)  # type: ignore[call-arg]  # pyright: ignore[reportCallIssue]
+
+    def _on_live_state_changed(self, live: bool) -> None:
+        if not live:
+            self._on_live_ended()
+
+    def _on_live_errored(self, message: str) -> None:
+        self._on_live_ended()
+
+    def _on_live_ended(self) -> None:
+        """Close the Live lasers once, unless something else now owns them."""
+        global _live_lasers_open
+        from pymmcore_gui.asi_z_stack.camera_worker_service import (
+            CameraWorkerServiceState,
+        )
+
+        if not _live_lasers_open:
+            return  # closed by the Live button or handed to a Snap
+        state = self._service.state if self._service is not None else None
+        if state is CameraWorkerServiceState.LIVE:
+            return  # Live was started again; its lasers stay on
+        if state is CameraWorkerServiceState.MDA or self._mmc.mda.is_running():
+            # The MDA stopped Live after its channel preset routed the BNCs:
+            # closing now would darken the first volume.
+            _live_lasers_open = False
+            logger.info(
+                "Live ended for an MDA; its channel presets drive the laser outputs."
+            )
+            return
+        _close_live_lasers("Live ended")
+
+
 def _init_toggle_live(action: QCoreAction) -> None:
     from pymmcore_gui.asi_z_stack.camera_worker_service import (
         CameraWorkerService,
@@ -181,6 +343,7 @@ def _init_toggle_live(action: QCoreAction) -> None:
 
     mmc = action.mmc
     connected_service: CameraWorkerService | None = None
+    laser_guard = _LiveLaserGuard(action)
 
     def _sync_service_connection() -> None:
         # The mmc sequence-acquisition events below never fire once Live
@@ -192,6 +355,7 @@ def _init_toggle_live(action: QCoreAction) -> None:
         # service instance can change across a reload.
         nonlocal connected_service
         svc = CameraWorkerService.get_active()
+        laser_guard.follow(svc)
         if svc is connected_service:
             return
         if connected_service is not None:
@@ -239,6 +403,10 @@ def _prepare_for_reload(mmc: CMMCorePlus) -> bool:
 
         QMessageBox.warning(None, "Cannot load configuration", str(exc))
         return False
+    if _live_lasers_open:
+        # The teardown stopped Live. Close its lasers now, with the hub still
+        # loaded, instead of in the queued Live-ended slot after the reload.
+        _close_live_lasers("configuration reload")
     return True
 
 
