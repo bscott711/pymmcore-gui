@@ -1,0 +1,305 @@
+"""Run folders of the galvo calibration: atomic files, loading, re-analysis, CLI.
+
+Folders are written by hand from small synthetic experiments (no rig), so
+incomplete and damaged folders can be built exactly.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+from functools import cache
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import pytest
+
+from pymmcore_gui.galvo_calibration import storage
+from pymmcore_gui.galvo_calibration.__main__ import main
+from pymmcore_gui.galvo_calibration.analysis import (
+    CalibrationFit,
+    VolumeProjections,
+    from_json_dict,
+)
+from pymmcore_gui.galvo_calibration.synthetic import make_bead_field, simulate_run
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+N_PLANES, ROWS, COLS = 81, 48, 256
+TRUE_STEP = 0.455
+AMPLITUDE_DEG = 0.4  # 40 um nominal scan at 100 um/deg
+OFFSETS = [(0.0, 0.0), (10.0, 0.0), (-10.0, 0.0), (0.0, 10.0), (0.0, -10.0), (0.0, 0.0)]
+X0, Y0 = 1000.0, -500.0
+
+
+@cache
+def _experiment() -> tuple[np.ndarray, tuple[VolumeProjections, ...]]:
+    rng = np.random.default_rng(3)
+    field = make_bead_field(
+        40, n_planes=N_PLANES, rows=ROWS, cols=COLS, true_step_um=TRUE_STEP, rng=rng
+    )
+    pos, projs = simulate_run(
+        field,
+        OFFSETS,
+        n_planes=N_PLANES,
+        rows=ROWS,
+        cols=COLS,
+        true_step_um=TRUE_STEP,
+        rng=rng,
+        phi_deg=8.0,
+    )
+    return pos, tuple(projs)
+
+
+def _write_folder(
+    run_dir: Path,
+    n_volumes: int = len(OFFSETS),
+    *,
+    status: str = "completed",
+    restore: bool = True,
+    result: bool = True,
+    galvo: dict[str, Any] | None = None,
+) -> Path:
+    """A run folder with the first ``n_volumes`` of the synthetic experiment."""
+    run_dir.mkdir(parents=True, exist_ok=True)
+    pos, projs = _experiment()
+    volumes = []
+    for i in range(n_volumes):
+        name = storage.projection_file_name(i, "Camera 1/A")
+        projs[i].save(run_dir / name)
+        target = (X0 + pos[i][0], Y0 + pos[i][1])
+        volumes.append(
+            storage.VolumeEntry(
+                index=i,
+                offset_um=(float(pos[i][0]), float(pos[i][1])),
+                commanded_um=target,
+                readback_um=target,
+                files={"Camera 1/A": name},
+                frames={"Camera 1/A": N_PLANES},
+                time="2026-12-04T10:00:00+00:00",
+            ).to_json()
+        )
+    storage.write_json_atomic(
+        run_dir / storage.RUN_FILE,
+        {
+            "format": storage.RUN_FORMAT,
+            "format_version": storage.FORMAT_VERSION,
+            "plan": {"nominal_step_um": 0.5, "num_slices": N_PLANES},
+            "planned_offsets_um": [list(o) for o in OFFSETS],
+            "status": status,
+            "galvo_record": (
+                {"amplitude_deg": AMPLITUDE_DEG, "num_slices": N_PLANES}
+                if galvo is None
+                else galvo
+            ),
+            "volumes": volumes,
+            "restore": [{"step": "stage", "ok": True, "detail": ""}] if restore else [],
+        },
+    )
+    if result:
+        storage.write_json_atomic(run_dir / storage.RESULT_FILE, {"status": status})
+    return run_dir
+
+
+# --------------------------------------------------------------------------- #
+# files
+# --------------------------------------------------------------------------- #
+
+
+def test_atomic_write_replaces_and_leaves_no_part(tmp_path: Path) -> None:
+    path = tmp_path / "run.json"
+    storage.write_json_atomic(path, {"a": 1})
+    storage.write_json_atomic(path, {"a": 2, "nan": float("nan")})
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["run.json"]
+    data = storage.read_json(path)
+    assert data["a"] == 2
+    assert math.isnan(data["nan"])
+
+
+def test_atomic_write_failure_keeps_the_previous_file(tmp_path: Path) -> None:
+    path = tmp_path / "run.json"
+    storage.write_json_atomic(path, {"a": 1})
+    with pytest.raises(TypeError):
+        storage.write_json_atomic(path, {"a": object()})
+    assert storage.read_json(path) == {"a": 1}
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["run.json"]
+
+
+def test_names_are_filename_safe_and_folders_unique(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    assert storage.safe_label("Camera 1/A:B") == "Camera_1_A_B"
+    assert storage.projection_file_name(3, "Cam-1.x") == "vol_03_Cam-1.x.npz"
+    when = datetime(2026, 12, 4, 9, 8, 7, tzinfo=timezone.utc)
+    first = storage.new_run_dir(tmp_path / "out", when)
+    second = storage.new_run_dir(tmp_path / "out", when)
+    assert first.name == "20261204-090807"
+    assert second.name == "20261204-090807-2"
+    assert first.is_dir() and second.is_dir()
+
+
+def test_volume_entry_json_round_trip() -> None:
+    entry = storage.VolumeEntry(
+        index=2,
+        offset_um=(-10.0, 0.0),
+        commanded_um=(990.0, -500.0),
+        readback_um=(990.04, -500.03),
+        files={"Camera-1": "vol_02_Camera-1.npz"},
+        frames={"Camera-1": 81},
+        time="t",
+    )
+    again = storage.VolumeEntry.from_json(json.loads(json.dumps(entry.to_json())))
+    assert again == entry
+    with pytest.raises(storage.RunFolderError):
+        storage.VolumeEntry.from_json({"index": 1})
+
+
+def test_result_json_round_trips_the_fit(tmp_path: Path) -> None:
+    run_dir = _write_folder(tmp_path / "run")
+    res = storage.analyze_run_folder(run_dir)
+    assert res.fit is not None
+    outcome = storage.AnalysisOutcome(
+        camera=res.camera, fit=res.fit, per_camera=dict(res.per_camera)
+    )
+    data = json.loads(json.dumps(storage.result_json(outcome, status="completed")))
+    again = from_json_dict(CalibrationFit, data["fit"])
+    assert again.step_um == res.fit.step_um
+    assert again.warnings == res.fit.warnings
+    assert data["camera"] == "Camera 1/A"
+
+
+# --------------------------------------------------------------------------- #
+# loading and re-analysis
+# --------------------------------------------------------------------------- #
+
+
+def test_load_run_refuses_what_is_not_a_run(tmp_path: Path) -> None:
+    with pytest.raises(storage.RunFolderError):
+        storage.load_run(tmp_path)
+    storage.write_json_atomic(tmp_path / "run.json", {"format": "other"})
+    with pytest.raises(storage.RunFolderError, match="not a galvo calibration"):
+        storage.load_run(tmp_path)
+    storage.write_json_atomic(
+        tmp_path / "run.json", {"format": storage.RUN_FORMAT, "format_version": 99}
+    )
+    with pytest.raises(storage.RunFolderError, match="format version"):
+        storage.load_run(tmp_path)
+    res = storage.analyze_run_folder(tmp_path)
+    assert res.status == "failed"
+    assert "format version" in res.error
+
+
+def test_complete_folder_reanalyses_to_the_true_step(tmp_path: Path) -> None:
+    run_dir = _write_folder(tmp_path / "run")
+    stored = storage.load_run(run_dir / "run.json")
+    assert len(stored.volumes) == len(OFFSETS)
+    assert stored.result == {"status": "completed"}
+    res = storage.analyze_run_folder(run_dir)
+    assert res.status == "completed", res.error
+    assert res.fit is not None
+    assert res.fit.step_um == pytest.approx(TRUE_STEP, rel=0.005)
+    assert res.deg_per_plane == pytest.approx(AMPLITUDE_DEG / (N_PLANES - 1))
+    assert res.fit.slope_um_per_deg == pytest.approx(
+        TRUE_STEP / res.deg_per_plane, rel=0.005
+    )
+    assert res.missing == []
+
+
+def test_incomplete_folder_is_reanalysed_and_says_what_is_missing(
+    tmp_path: Path,
+) -> None:
+    # interrupted after 4 of 6 volumes: no result, no restore report
+    run_dir = _write_folder(
+        tmp_path / "run", 4, status="running", restore=False, result=False
+    )
+    res = storage.analyze_run_folder(run_dir)
+    assert res.status == "completed", res.error
+    assert res.fit is not None
+    assert res.fit.n_volumes == 4
+    assert res.fit.step_um == pytest.approx(TRUE_STEP, rel=0.01)
+    text = " ".join(res.missing)
+    assert "2 of 6 planned volumes were not measured" in text
+    assert "never finished" in text
+    assert "no result.json" in text
+    assert "no restore report" in text
+
+
+def test_folder_with_a_lost_file_uses_the_rest(tmp_path: Path) -> None:
+    run_dir = _write_folder(tmp_path / "run")
+    (run_dir / storage.projection_file_name(4, "Camera 1/A")).unlink()
+    res = storage.analyze_run_folder(run_dir)
+    assert res.status == "completed", res.error
+    assert res.fit is not None and res.fit.n_volumes == len(OFFSETS) - 1
+    assert any("vol_04" in m and "missing" in m for m in res.missing)
+
+
+@pytest.mark.parametrize(
+    ("n_volumes", "galvo", "words"),
+    [
+        (2, None, "at least 3"),
+        (3, None, "collinear"),  # reference, +X, -X: one stage axis only
+        (6, {"num_slices": N_PLANES}, "galvo step in degrees"),
+    ],
+)
+def test_folder_that_cannot_give_a_fit_says_why(
+    tmp_path: Path, n_volumes: int, galvo: dict[str, Any] | None, words: str
+) -> None:
+    run_dir = _write_folder(tmp_path / "run", n_volumes, galvo=galvo)
+    res = storage.analyze_run_folder(run_dir)
+    assert res.status == "failed"
+    assert res.fit is None
+    assert words in res.error
+
+
+def test_camera_choice_and_forced_camera(tmp_path: Path) -> None:
+    pos, projs = _experiment()
+    blank = VolumeProjections(
+        kv=np.full_like(projs[0].kv, 100.0), ku=np.full_like(projs[0].ku, 100.0)
+    )
+    readbacks = [(float(a), float(b)) for a, b in pos]
+    data = {"A": list(projs), "B": [blank] * len(projs)}
+    auto = storage.analyze_projections(
+        readbacks, data, deg_per_plane=0.005, nominal_step_um=0.5
+    )
+    assert auto.camera == "A"
+    assert isinstance(auto.per_camera["B"], str)
+    forced = storage.analyze_projections(
+        readbacks, data, deg_per_plane=0.005, nominal_step_um=0.5, camera="B"
+    )
+    assert forced.fit is None and "B" in forced.error
+    unknown = storage.analyze_projections(
+        readbacks, data, deg_per_plane=0.005, nominal_step_um=0.5, camera="C"
+    )
+    assert "no data" in unknown.error
+    bad = storage.analyze_projections(
+        readbacks, data, deg_per_plane=float("nan"), nominal_step_um=0.5
+    )
+    assert bad.fit is None and "not usable" in bad.error
+
+
+# --------------------------------------------------------------------------- #
+# command line
+# --------------------------------------------------------------------------- #
+
+
+def test_cli_prints_text_and_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run_dir = _write_folder(tmp_path / "run", 4, status="running", result=False)
+    assert main([str(run_dir)]) == 0
+    text = capsys.readouterr().out
+    for words in ("Step:", "Slope:", "Pixel cross-check", "Angles:", "Residuals:"):
+        assert words in text
+    assert "Missing: 2 of 6 planned volumes" in text
+
+    assert main([str(run_dir), "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    assert data["status"] == "completed"
+    assert data["fit"]["step_um"] == pytest.approx(TRUE_STEP, rel=0.01)
+    assert data["missing"]
+
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert main([str(empty)]) == 1
+    assert "No calibration" in capsys.readouterr().out
