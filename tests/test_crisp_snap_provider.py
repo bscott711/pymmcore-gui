@@ -30,6 +30,13 @@ def _service(monkeypatch: pytest.MonkeyPatch, svc: object) -> None:
     )
 
 
+def _idle_core() -> MagicMock:
+    """A core with no MDA running (the snap provider refuses during one)."""
+    mmc = MagicMock()
+    mmc.mda.is_running.return_value = False
+    return mmc
+
+
 def test_snaps_through_the_camera_worker_service(
     monkeypatch: pytest.MonkeyPatch, lasers: list[str]
 ) -> None:
@@ -37,7 +44,7 @@ def test_snaps_through_the_camera_worker_service(
     svc = MagicMock()
     svc.snap.return_value = frames
     _service(monkeypatch, svc)
-    mmc = MagicMock()
+    mmc = _idle_core()
     assert snap_for_crispy(mmc) is frames
     assert lasers == ["on", "off"]
     mmc.snapImage.assert_not_called()
@@ -65,7 +72,7 @@ def test_the_lasers_go_off_when_the_snap_fails(
     svc.snap.side_effect = RuntimeError("worker timed out")
     _service(monkeypatch, svc)
     with pytest.raises(RuntimeError, match="worker timed out"):
-        snap_for_crispy(MagicMock())
+        snap_for_crispy(_idle_core())
     assert lasers == ["on", "off"]
 
 
