@@ -2388,7 +2388,7 @@ def test_healthy_teardown_makes_the_same_calls_in_the_same_order(
     rig = _TeardownRig(monkeypatch)
     caplog.clear()
 
-    with caplog.at_level(logging.DEBUG):
+    with caplog.at_level(logging.DEBUG, logger="pymmcore_gui.asi_z_stack"):
         rig.engine.teardown_sequence(rig.seq)
 
     assert rig.rec.mock_calls == _HEALTHY_TEARDOWN_CALLS
@@ -2406,7 +2406,7 @@ def test_a_failing_teardown_step_never_skips_the_others(
     _break_step(rig, monkeypatch, failing)
     caplog.clear()
 
-    with caplog.at_level(logging.DEBUG):
+    with caplog.at_level(logging.DEBUG, logger="pymmcore_gui.asi_z_stack"):
         rig.engine.teardown_sequence(rig.seq)  # must not raise
 
     logs = [r.getMessage() for r in caplog.records]
@@ -2495,7 +2495,7 @@ def test_setup_failing_before_the_capture_leaves_autoshutter_alone(
 
     with pytest.raises(WorkerDiedError):
         rig.engine.setup_sequence(rig.seq)  # run 2 fails before the capture
-    with caplog.at_level(logging.DEBUG):
+    with caplog.at_level(logging.DEBUG, logger="pymmcore_gui.asi_z_stack"):
         rig.engine.teardown_sequence(rig.seq)
 
     rig.core.setAutoShutter.assert_not_called()
