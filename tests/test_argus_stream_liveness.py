@@ -431,6 +431,74 @@ def test_an_end_signal_long_after_the_last_plane_ends_the_run_normally(
     session.shutdown(timeout=1)
 
 
+def test_planes_arriving_after_the_mda_stopped_hold_the_run_open(
+    fake: _FakeReceiver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Planes taken before the runner stopped can reach frameReady after it
+    (the slots are queued on the GUI thread): each restarts the period, so
+    Argus's copy is not cut short."""
+    monkeypatch.setattr(session_mod, "_NO_END_SIGNAL_S", 0.6)
+    monkeypatch.setattr(session_mod, "_POLL_TIMEOUT_MS", 20)  # look often
+    session, core = _runner_session(fake.port)
+    seq = _timelapse(9)
+    events = iter(seq)
+    session.sequenceStarted(seq, {})  # pyright: ignore[reportArgumentType]
+    session.frameReady(_plane(), next(events), {})  # pyright: ignore[reportArgumentType]
+    assert _wait(lambda: len(_of(fake, MSG_FRAME)) == 1)
+    core.set_state(RunState.FINISHING)  # stopped, and no end signal follows
+    for event in events:  # 8 more planes over 1.6 s, well past the period
+        time.sleep(0.2)
+        session.frameReady(_plane(), event, {})  # pyright: ignore[reportArgumentType]
+    assert _of(fake, MSG_SESSION_END) == []
+    assert _wait(lambda: bool(_of(fake, MSG_SESSION_END)))
+    worker = session._all_workers[0]
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert len(_of(fake, MSG_FRAME)) == 9
+    assert _of(fake, MSG_SESSION_END) == [
+        {"reason": "client_abort", "detail": "no end-of-run signal"}
+    ]
+    session.shutdown(timeout=1)
+
+
+def test_seeing_the_mda_running_again_restarts_the_period(
+    fake: _FakeReceiver, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(session_mod, "_NO_END_SIGNAL_S", 0.6)
+    monkeypatch.setattr(session_mod, "_POLL_TIMEOUT_MS", 20)  # look often
+    session, core = _runner_session(fake.port)
+    running_seen: list[bool] = []
+    is_running = core.mda.is_running
+
+    def counted() -> bool:
+        running = is_running()
+        if running:
+            running_seen.append(running)
+        return running
+
+    monkeypatch.setattr(core.mda, "is_running", counted)
+    seq = _timelapse(3)
+    session.sequenceStarted(seq, {})  # pyright: ignore[reportArgumentType]
+    session.frameReady(_plane(), next(iter(seq)), {})  # pyright: ignore[reportArgumentType]
+    assert _wait(lambda: len(_of(fake, MSG_FRAME)) == 1)
+    core.set_state(RunState.FINISHING)
+    time.sleep(0.4)  # stopped for less than one period
+    seen = len(running_seen)
+    core.set_state(RunState.WAITING)
+    assert _wait(lambda: len(running_seen) > seen)  # the sender saw it running
+    core.set_state(RunState.FINISHING)
+    time.sleep(0.4)  # stopped 0.8 s in all, but only 0.4 s since it ran
+    assert _of(fake, MSG_SESSION_END) == []
+    assert _wait(lambda: bool(_of(fake, MSG_SESSION_END)))
+    worker = session._all_workers[0]
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert _of(fake, MSG_SESSION_END) == [
+        {"reason": "client_abort", "detail": "no end-of-run signal"}
+    ]
+    session.shutdown(timeout=1)
+
+
 # --- a healthy run is unchanged on the wire -----------------------------------
 
 
