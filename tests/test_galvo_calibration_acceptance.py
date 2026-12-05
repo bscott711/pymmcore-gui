@@ -219,7 +219,8 @@ def test_settings_file_is_reread_after_accept(tmp_path: Path) -> None:
         reverted = revert_to_nominal(file_timeout_s=5.0)
         assert reverted.ok and reverted.persisted is True
 
-        with patch.object(SettingsV1, "_write_settings", lambda self: None):
+        # flush hands the text to the settings writer, which calls this function
+        with patch.object(_settings, "_write_file_atomic", lambda path, text: None):
             lost = accept(_fit(0.46), run_dir=run_dir, sample="b", file_timeout_s=0.2)
         assert lost.ok
         assert lost.persisted is False

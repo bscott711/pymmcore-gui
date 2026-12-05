@@ -23,7 +23,7 @@ changes.
 | 2 | Teardown always finishes | S | safe | Part A PR #69 (merged 2026-12-04) | done (PR #72) |
 | 3 | Shutdown order and worker death reporting | M | safe | none | in progress (ACQ-08, CAM-07: PR #74) |
 | 4 | Stream sender liveness | M | safe | none | in progress (STR-01, STR-07: PR #73) |
-| 5 | Settings cannot be lost or crash startup | S | safe | Part A PR #69 (merged 2026-12-04) | open |
+| 5 | Settings cannot be lost or crash startup | S | safe | Part A PR #69 (merged 2026-12-04) | done except SET-12 (PR #77) |
 | 6 | The dataset describes itself | M | safe | Part A PR #69 (merged 2026-12-04) | open |
 | 7 | Save failures are loud and bounded | S | safe | Part A PR #69 (merged 2026-12-04) | open |
 | 8 | Run-ending errors stay visible | M | safe | none | open |
@@ -127,6 +127,12 @@ changes.
   frames.
 - Class: safe.
 - Depends on: Part A PR #69 (merged 2026-12-04). Files: `_settings.py`, `tests/test_settings.py`.
+- Done: PR #77 (2026-12-05): SET-01 (one writer, atomic write, a failed save is logged and shown), a bad or unreadable
+  file is kept as `pmm_settings.corrupt-<UTC>.json` and never renamed by a reader, SET-02 (a bad section or value no
+  longer stops the start), SET-06 (unknown keys are written back), SET-11 (warnings reach the log). Tests:
+  `tests/test_settings_persistence.py`. Open: SET-12.
+- Left for Windows / the rig: the move-aside has not run on Windows; after a start on defaults nothing restores the
+  stored values (close the GUI and rename the copy back).
 
 ## 6. The dataset describes itself
 
