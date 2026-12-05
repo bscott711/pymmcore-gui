@@ -483,32 +483,105 @@ def test_a_read_that_fails_at_first_is_tried_again(
     assert _copies(settings_file) == []  # nothing was unreadable in the end
 
 
-def test_a_file_that_cannot_be_opened_is_moved_aside_and_survives(
-    settings_file: Path, caplog: pytest.LogCaptureFixture
-) -> None:
+def _unopenable(path: Path, text: str) -> None:
+    """Make *path* a file that exists but cannot be opened."""
     _posix_only()
     if os.geteuid() == 0:
         pytest.skip("root can read a file with mode 0")
+    path.write_text(text, encoding="utf-8")
+    path.chmod(0)
+
+
+def _restore_modes(folder: Path) -> None:
+    for p in folder.iterdir():
+        p.chmod(0o600)
+
+
+def test_a_reader_that_cannot_open_the_file_leaves_it_alone(
+    settings_file: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A process that only reads (the backfill sender) never moves the file."""
     valid = json.dumps({"galvo": {"live_offset_deg": -0.31}})
-    settings_file.write_text(valid, encoding="utf-8")
-    settings_file.chmod(0)
+    _unopenable(settings_file, valid)
+    before = sorted(p.name for p in settings_file.parent.iterdir())
     caplog.set_level(logging.WARNING, logger=LOGGER)
     try:
         with pytest.warns(RuntimeWarning, match="Failed to read settings"):
             s = SettingsV1()
         assert s.galvo.live_offset_deg == -0.26  # the app starts on defaults
+        assert sorted(p.name for p in settings_file.parent.iterdir()) == before
+        assert settings_file.exists()
+        assert _copies(settings_file) == []
+        assert any(
+            "moved aside before the first save" in r.getMessage()
+            for r in caplog.records
+            if r.levelno == logging.ERROR
+        )
+
+        # the file can be opened again: the next read returns what it holds
+        settings_file.chmod(0o600)
+        assert settings_file.read_text(encoding="utf-8") == valid
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            again = SettingsV1()
+        assert again.galvo.live_offset_deg == -0.31
+        assert sorted(p.name for p in settings_file.parent.iterdir()) == before
+    finally:
+        _restore_modes(settings_file.parent)
+
+
+def test_the_first_save_moves_a_file_that_could_not_be_opened_aside(
+    settings_file: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    valid = json.dumps({"galvo": {"live_offset_deg": -0.31}})
+    _unopenable(settings_file, valid)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    try:
+        with pytest.warns(RuntimeWarning, match="Failed to read settings"):
+            s = SettingsV1()
+        assert _copies(settings_file) == []
+
+        s.flush(timeout=10)  # the first save moves the file, then writes the new one
         (copy,) = _copies(settings_file)
-        assert not settings_file.exists()  # the file was moved, not left to be replaced
         copy.chmod(0o600)
         assert copy.read_text(encoding="utf-8") == valid
-        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
-        assert any(str(copy) in r.getMessage() for r in errors)
+        assert json.loads(settings_file.read_text(encoding="utf-8")) == json.loads(
+            s._settings_json()
+        )
+        assert any(
+            str(copy) in r.getMessage()
+            for r in caplog.records
+            if r.levelno == logging.ERROR
+        )
 
-        s.flush(timeout=10)  # the first save writes the new file beside the copy
+        # later saves do not move the new file
+        s.galvo.live_offset_deg = -0.2
+        s.flush(timeout=10)
+        assert _copies(settings_file) == [copy]
         assert copy.read_text(encoding="utf-8") == valid
     finally:
-        for p in settings_file.parent.iterdir():
-            p.chmod(0o600)
+        _restore_modes(settings_file.parent)
+
+
+def test_a_save_does_not_depend_on_resolving_the_path(
+    settings_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A regular file is written as is; resolving a path never fails a save."""
+    settings_file.write_text("{}", encoding="utf-8")
+
+    def refuse(path: object) -> str:
+        raise OSError(448, "untrusted mount point")
+
+    monkeypatch.setattr(_settings.os.path, "realpath", refuse)
+    reported: list[BaseException] = []
+    monkeypatch.setattr(_settings, "_report_save_failure", reported.append)
+    state = _state(2, 2)
+    state.flush(timeout=10)
+    assert reported == []
+    assert settings_file.read_text(encoding="utf-8") == state._settings_json()
+    assert sorted(p.name for p in settings_file.parent.iterdir()) == [
+        settings_file.name
+    ]
 
 
 def test_a_save_keeps_the_mode_of_the_file(settings_file: Path) -> None:
@@ -549,7 +622,11 @@ s.galvo.live_offset_deg = -0.31
 _settings.TESTING = False
 atexit.register(s.flush)
 """
-    env = {k: v for k, v in os.environ.items() if k != "PYTEST_VERSION"}
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("PYTEST_VERSION", "MMGUI_NO_SETTINGS")
+    }
     env["QT_QPA_PLATFORM"] = "offscreen"
     run = subprocess.run(
         [sys.executable, "-c", script, str(path)],

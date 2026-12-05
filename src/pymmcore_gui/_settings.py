@@ -135,12 +135,18 @@ class MMGuiUserPrefsSource(PydanticBaseSettingsSource):
             # Never block the application from starting because of a settings file,
             # but keep the unreadable file: the next flush writes over it.
             copy = _keep_unreadable_copy(SETTINGS_FILE_NAME)
+            if copy:
+                outcome = f"is kept as {copy}"
+            elif SETTINGS_FILE_NAME in _NOT_COPIED:
+                outcome = "is moved aside before the first save"
+            else:
+                outcome = "could not be copied"
             logger.error(
                 "Could not read settings from %s (%s); every setting is at its "
                 "default. The unreadable file %s",
                 SETTINGS_FILE_NAME,
                 e,
-                f"is kept as {copy}" if copy else "could not be copied",
+                outcome,
             )
             warnings.warn(
                 f"Failed to read settings from {SETTINGS_FILE_NAME}: {e}",
@@ -316,11 +322,17 @@ def _copy_names(path: Path) -> Iterator[Path]:
         yield path.with_name(f"{path.stem}.corrupt-{stamp}{extra}{path.suffix}")
 
 
+# Settings files that could not be opened to copy them. Reading never moves a
+# file (a process that only reads the settings must leave it alone); the save
+# that is about to replace the file moves it aside first.
+_NOT_COPIED: set[Path] = set()
+
+
 def _move_aside(path: Path) -> Path | None:
     """Rename a settings file that cannot be opened; return the new name, or None.
 
-    A rename needs no permission to read the file, and it means the next save
-    cannot replace the file: what it held stays under the new name.
+    A rename needs no permission to read the file, and it means the save that
+    follows does not replace the file: what it held stays under the new name.
     """
     for copy in _copy_names(path):
         if copy.exists():
@@ -335,14 +347,19 @@ def _keep_unreadable_copy(path: Path) -> Path | None:
 
     The copy is ``<stem>.corrupt-<UTC time><suffix>`` beside *path*. An earlier
     copy is never overwritten, and a file already copied is not copied again. A
-    file that cannot be opened to copy it is moved aside instead.
+    file that cannot be opened is not touched here: it is noted in ``_NOT_COPIED``
+    and the next save moves it aside before it writes the new file.
     """
     try:
         try:
             data = path.read_bytes()
         except OSError:
-            logger.exception("Could not read %s to copy it; moving it aside", path)
-            return _move_aside(path)
+            logger.exception(
+                "Could not read %s to copy it; it is moved aside before the first save",
+                path,
+            )
+            _NOT_COPIED.add(path)
+            return None
         for earlier in sorted(path.parent.glob(f"{path.stem}.corrupt-*{path.suffix}")):
             with contextlib.suppress(OSError):
                 if earlier.stat().st_size == len(data) and earlier.read_bytes() == data:
@@ -1118,9 +1135,14 @@ def _write_file_atomic(path: Path, text: str) -> None:
     fsynced, and is then renamed over *path*, so *path* always holds either the
     previous file or the new one in full. A failure is logged and leaves the
     previous file as it was. If *path* is a symbolic link, its target is replaced
-    and the link stays; the mode of an existing file is kept.
+    and the link stays; the mode of an existing file is kept. A file that could
+    not be opened when the settings were read is renamed first, so what it held
+    is kept.
     """
-    path = Path(os.path.realpath(path))
+    given = path
+    with contextlib.suppress(OSError, ValueError):
+        if path.is_symlink():
+            path = Path(os.path.realpath(path))
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         try:
@@ -1133,7 +1155,12 @@ def _write_file_atomic(path: Path, text: str) -> None:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
-        if path.exists():
+        if given in _NOT_COPIED:
+            _NOT_COPIED.discard(given)
+            with contextlib.suppress(OSError):
+                if (kept := _move_aside(path)) is not None:
+                    logger.error("The unreadable settings file is kept as %s", kept)
+        if os.name == "posix" and path.exists():
             with contextlib.suppress(OSError):
                 shutil.copymode(path, tmp)
         for attempt in range(_REPLACE_ATTEMPTS):
