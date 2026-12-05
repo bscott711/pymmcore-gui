@@ -3,6 +3,7 @@ from __future__ import annotations
 import threading
 import time
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 from pymmcore_plus.mda import RunState
@@ -12,6 +13,9 @@ from pymmcore_gui._mmcore_shutdown import (
     shutdown_mmcore,
     track_mda_thread,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Iterable, Iterator
 
 
 def test_shutdown_unloads_all_devices(mmcore) -> None:
@@ -502,3 +506,85 @@ def test_mda_phase_check_failure_takes_the_old_order(caplog) -> None:  # type: i
         _run_shutdown(core, calls, mda_thread=None, service=_FakeService(calls))
     assert calls == _NO_MDA_ORDER
     assert any("whether an MDA is running" in r.getMessage() for r in caplog.records)
+
+
+def test_mda_state_check_import_failure_takes_the_old_order(caplog) -> None:  # type: ignore[no-untyped-def]
+    """If ``RunState`` cannot be imported, shutdown logs it and runs the steps in
+    the old order instead of raising before any step."""
+    import logging
+    import sys
+
+    calls: list[str] = []
+    with (
+        caplog.at_level(logging.WARNING, logger="pymmcore_gui"),
+        patch.dict(sys.modules, {"pymmcore_plus.mda": None}),
+    ):
+        _run_shutdown(
+            _FakeCore(calls), calls, mda_thread=None, service=_FakeService(calls)
+        )
+    assert calls == _NO_MDA_ORDER
+    assert any("whether an MDA is running" in r.getMessage() for r in caplog.records)
+
+
+def test_real_runner_phase_contract() -> None:
+    """Pin the two facts of the real ``MDARunner`` that ``_mda_is_running`` uses.
+
+    Inside ``teardown_sequence`` the phase is FINISHING while ``is_running()`` is
+    already False; and the phase is IDLE while the run's thread still waits for a
+    save handler to flush. Nothing here needs a core or Micro-Manager.
+    """
+    import useq
+    from pymmcore_plus.mda import MDARunner
+
+    runner = MDARunner()
+    in_teardown: list[tuple[RunState, bool]] = []
+    flush_started = threading.Event()
+    release = threading.Event()
+
+    class _Engine:
+        def setup_sequence(self, sequence: object) -> None:
+            return None
+
+        def setup_event(self, event: object) -> None:
+            return None
+
+        def exec_event(self, event: object) -> list[object]:
+            return []
+
+        def event_iterator(self, events: Iterable[object]) -> Iterator[object]:
+            return iter(events)
+
+        def teardown_event(self, event: object) -> None:
+            return None
+
+        def teardown_sequence(self, sequence: object) -> None:
+            in_teardown.append((runner.status.phase, runner.is_running()))
+
+    class _Handler:
+        def frameReady(self, *args: object) -> None:
+            return None
+
+        def sequenceFinished(self, sequence: object) -> None:
+            flush_started.set()
+            release.wait()
+
+    runner.set_engine(_Engine())  # type: ignore[arg-type]
+    handler = _Handler()
+    sequence = useq.MDASequence(axis_order="t", time_plan={"interval": 0, "loops": 1})
+    thread = threading.Thread(
+        target=lambda: runner.run(sequence, output=handler),  # type: ignore[arg-type]
+        daemon=True,
+    )
+    thread.start()
+    try:
+        assert flush_started.wait(10.0)
+        deadline = time.monotonic() + 10.0
+        while runner.status.phase is not RunState.IDLE and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert in_teardown == [(RunState.FINISHING, False)]
+        assert runner.status.phase is RunState.IDLE
+        assert thread.is_alive()
+    finally:
+        release.set()
+        thread.join(10.0)
+    assert not thread.is_alive()

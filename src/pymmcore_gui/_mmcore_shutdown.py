@@ -65,7 +65,7 @@ _RUN_MDA_WRAPPED_ATTR = "_mmcore_gui_run_mda_wrapped"
 def track_mda_thread(mmc: CMMCorePlus) -> None:
     """Idempotently wrap ``mmc.run_mda`` so its `Thread` is tracked for shutdown.
 
-    Without this, `shutdown_mmcore` can only *poll* ``mmc.mda.is_running()``
+    Without this, `shutdown_mmcore` can only poll the runner's phase
     while cancelling an in-progress MDA -- and that is racy: `MDARunner.cancel()`
     can flip the runner's state to a non-running one (making `is_running()`
     return `False`) *before* the acquisition thread has actually finished a
@@ -125,8 +125,10 @@ def shutdown_mmcore(
        ``_stop_live``, whose ``mmc.isSequenceRunning()`` checks are no-ops
        for cameras owned by worker processes (``mmc`` never sees them
        running): the service shutdown is what stops Live on those cameras.
-       Live and an MDA never hold the workers together, so step 1 does not
-       delay stopping Live.
+       From its first event to its teardown an MDA holds the workers alone,
+       so Live cannot be running then. Before the first event (the runner is
+       preparing) Live may still stream; step 1 then delays its stop by the
+       join. The lasers are closed after both steps either way.
     3. Live on the main core; then, only if step 1 did not run, the (no-op)
        MDA cancel, joined for at most ``_MDA_TEARDOWN_TIMEOUT_S`` (the old
        budget); then lasers, background readers and ``unloadAllDevices``.
@@ -187,9 +189,9 @@ def _mda_is_running(mmc: CMMCorePlus, mda_thread: Thread | None) -> bool:
     then only waits for the save handlers to flush, and nothing it does
     touches the camera workers.
     """
-    from pymmcore_plus.mda import RunState
-
     try:
+        from pymmcore_plus.mda import RunState
+
         if mmc.mda.status.phase is RunState.IDLE:
             return False
     except Exception:
