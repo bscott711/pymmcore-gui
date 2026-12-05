@@ -26,7 +26,7 @@ changes.
 | 5 | Settings cannot be lost or crash startup | S | safe | Part A PR #69 (merged 2026-12-04) | done except SET-12 (PR #77) |
 | 6 | The dataset describes itself | M | safe | Part A PR #69 (merged 2026-12-04) | partly done (PR #78) |
 | 7 | Save failures are loud and bounded | S | safe | Part A PR #69 (merged 2026-12-04) | open |
-| 8 | Run-ending errors stay visible | M | safe | none | open |
+| 8 | Run-ending errors stay visible | M | safe | none | done, not run on the rig (PR #79) |
 | 9 | Silent sequence mishandling is announced | M | safe (warnings and failure-path checks) | Part A PR #69 (merged 2026-12-04) | open |
 | 10 | A test command and a gate that exist | M | safe | none | open |
 | 11 | Docs match the code | M | safe | 1 to 10 for the changelog | open |
@@ -195,6 +195,17 @@ changes.
   suppresses exceptions with no log, and repeated preview failures leave no trace after the first.
 - Class: safe.
 - Depends on: none.
+- Done: PR #79: GUI-04 (an exception that ends the MDA thread, or a run that finished `errored` with no exception
+  reported, gives a sticky notice; the status bar keeps a "Last run: <outcome> at <time>" label until the next run ends),
+  GUI-02 (`EXCEPTION_LOG` holds at most 200 entries as formatted text with the `__cause__` chain, the notification list
+  is bounded to 200, `show_locals` only under `--debug`; a notice opens the traceback of its own error), GUI-05 (the
+  excepthooks are installed at the top of `create_mmgui`; a config that fails to load logs and shows a sticky error),
+  GUI-07 (plugin failures are held until the window is shown, then shown sticky), GUI-13 (the `aboutToQuit` safety net
+  logs its failure; a preview fetch failure is logged once per distinct message per streaming run). Tests:
+  `tests/test_run_errors_visible.py`.
+- Left for Windows / the rig: not run on hardware or in a long unattended run; the errored-run notice waits for the run
+  thread to finish flushing (up to 60 s) before it decides whether an exception was reported, and that timing, the
+  status-bar label and the held startup notices have only been exercised offscreen.
 
 ## 9. Silent sequence mishandling is announced
 

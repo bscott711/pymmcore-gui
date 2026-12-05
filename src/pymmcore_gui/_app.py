@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import logging
 import os
 import sys
 import traceback
@@ -12,6 +13,8 @@ from typing import TYPE_CHECKING, Literal, cast
 from superqt.utils import WorkerBase
 
 from pymmcore_gui import __version__
+from pymmcore_gui._exceptions import EXCEPTION_LOG as EXCEPTION_LOG
+from pymmcore_gui._exceptions import record_exception
 from pymmcore_gui._main_window import ICON, RESOURCES, MicroManagerGUI
 from pymmcore_gui._plugins import load_plugins
 from pymmcore_gui._qt.QtCore import (
@@ -47,7 +50,7 @@ if TYPE_CHECKING:
 
     from pymmcore_plus import CMMCorePlus
 
-    ExcTuple = tuple[type[BaseException], BaseException, TracebackType | None]
+logger = logging.getLogger(__name__)
 
 APP_NAME = "pyMM"
 APP_VERSION = __version__
@@ -97,6 +100,21 @@ class MMQApplication(QApplication):
                 _set_osx_app_name(APP_NAME)
 
         self.aboutToQuit.connect(WorkerBase.await_workers)
+
+
+def _shutdown_on_quit(win: MicroManagerGUI) -> None:
+    """Shut the core down when the app quits (``aboutToQuit``).
+
+    Safety net for exit paths that bypass ``MicroManagerGUI.closeEvent`` (e.g.
+    ``app.quit()`` from the embedded console). Idempotent: calling this after
+    ``closeEvent`` already ran is a cheap no-op. Never raises; a failure is logged.
+    """
+    try:
+        from pymmcore_gui._mmcore_shutdown import shutdown_mmcore
+
+        shutdown_mmcore(win.mmcore, camera_worker_service=win._camera_worker_service)
+    except Exception:
+        logger.exception("Error during mmcore shutdown on quit")
 
 
 def create_mmgui(
@@ -154,6 +172,13 @@ def create_mmgui(
             stacklevel=2,
         )
 
+    # Install the hooks before anything can raise inside a Qt slot: under PyQt6 an
+    # exception in a slot with the default ``sys.excepthook`` aborts the process,
+    # and a slot that raises while the window is built or the config loads
+    # (e.g. ``systemConfigurationLoaded``) is exactly that case.
+    if install_sys_excepthook:
+        _install_excepthook()
+
     # Everything below this point -- building the main window, loading a
     # hardware config -- runs synchronously on this thread *before* app.exec()
     # starts, so there's no event loop yet to paint anything. Without a
@@ -181,6 +206,9 @@ def create_mmgui(
         win.restore_state(show=True)
         if splash is not None:
             splash.finish(win)
+        # Startup failures (plugins, config) were held back until now: a toast made
+        # while the window is hidden behind the splash would never be seen.
+        win.release_startup_notices()
 
     # Don't show the window until the session's ASI/PLogic circular-buffer
     # grow (if any) has actually finished. It runs on a background thread
@@ -205,18 +233,7 @@ def create_mmgui(
 
     win.bufferReady.connect(_on_startup_ready)
 
-    def _on_about_to_quit() -> None:
-        # Safety net for exit paths that bypass MicroManagerGUI.closeEvent
-        # (e.g. app.quit() from the embedded console). Idempotent: calling
-        # this after closeEvent already ran is a cheap no-op.
-        with suppress(Exception):
-            from pymmcore_gui._mmcore_shutdown import shutdown_mmcore
-
-            shutdown_mmcore(
-                win.mmcore, camera_worker_service=win._camera_worker_service
-            )
-
-    app.aboutToQuit.connect(_on_about_to_quit)
+    app.aboutToQuit.connect(lambda: _shutdown_on_quit(win))
 
     # Optional auto-close delay for test_bundle.py
     if quit_s := os.environ.get("PYMMGUI_TEST_QUIT_AFTER"):
@@ -237,11 +254,11 @@ def create_mmgui(
                 _set_status("Loading configuration...")
                 win.mmcore.loadSystemConfiguration(config)
                 config_loaded = True
-            except Exception as e:  # pragma: no cover
-                warnings.warn(
-                    f"Failed to load system configuration: {e}",
-                    RuntimeWarning,
-                    stacklevel=2,
+            except Exception as e:
+                logger.exception("Failed to load system configuration %s", config)
+                win.post_startup_notice(
+                    f"Failed to load system configuration {config}: {e}",
+                    severity="error",
                 )
 
     if config_loaded:
@@ -259,8 +276,6 @@ def create_mmgui(
         # waiting forever.
         _on_startup_ready()
 
-    if install_sys_excepthook:
-        _install_excepthook()
     if install_sentry:
         _sentry.install_error_reporter()
 
@@ -476,6 +491,15 @@ def _install_excepthook() -> None:
     install_threading_excepthook()
 
 
+def _show_locals() -> bool:
+    """Whether the printed traceback includes local variables: only under ``--debug``.
+
+    ``--debug`` sets the ``asi_z_stack`` logger to DEBUG (see ``_cli.run``); nothing
+    else does. Printing locals is slow and writes large values to the console.
+    """
+    return logging.getLogger("pymmcore_gui.asi_z_stack").isEnabledFor(logging.DEBUG)
+
+
 def rich_print_exception(
     exc_type: type[BaseException],
     exc_value: BaseException,
@@ -491,7 +515,7 @@ def rich_print_exception(
         exc_traceback,
         suppress=[psygnal],
         max_frames=100 if IS_FROZEN else 10,
-        show_locals=True,
+        show_locals=_show_locals(),
     )
     Console(stderr=True).print(tb)
 
@@ -507,16 +531,15 @@ def _print_exception(
         traceback.print_exception(exc_type, value=exc_value, tb=exc_traceback)
 
 
-# This log list is used by the ExceptionLog widget
-# Be aware that it's currently possible for that widget to clear this list.
-# If an immutable record of exceptions is needed, additional logic will be required.
-EXCEPTION_LOG: list[ExcTuple] = []
+# ``EXCEPTION_LOG`` (imported above from ``_exceptions``) is used by the ExceptionLog
+# widget. It is bounded and holds formatted text, not live exceptions or tracebacks.
+# Be aware that it's currently possible for that widget to clear it.
 
 
 def ndv_excepthook(
     exc_type: type[BaseException], exc_value: BaseException, tb: TracebackType | None
 ) -> None:
-    EXCEPTION_LOG.append((exc_type, exc_value, tb))
+    record_exception(exc_type, exc_value, tb)
     _print_exception(exc_type, exc_value, tb)
     if sig := getattr(QApplication.instance(), "exceptionRaised", None):
         sig.emit(exc_value)

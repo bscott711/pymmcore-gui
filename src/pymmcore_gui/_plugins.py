@@ -27,7 +27,8 @@ def load_plugins(win: MicroManagerGUI) -> None:
 
     Each entry point is loaded and called as ``fn(win)``. Plugins are isolated
     from each other and from the GUI: an exception while loading or calling one
-    plugin is logged, shown as a warning notification, and does not stop the
+    plugin is logged, shown as a sticky warning notification once the window is
+    shown (see ``MicroManagerGUI.post_startup_notice``), and does not stop the
     remaining plugins or the application.
 
     Parameters
@@ -54,6 +55,6 @@ def load_plugins(win: MicroManagerGUI) -> None:
 
 def _warn(win: MicroManagerGUI, message: str) -> None:
     try:
-        win.nm.show_warning_message(message)
+        win.post_startup_notice(message)
     except Exception:
         logger.debug("Could not show plugin warning notification", exc_info=True)
