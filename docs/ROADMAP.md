@@ -26,7 +26,7 @@ changes.
 | 5 | Settings cannot be lost or crash startup | S | safe | Part A PR #69 (merged 2026-12-04) | done except SET-12 (PR #77) |
 | 6 | The dataset describes itself | M | safe | Part A PR #69 (merged 2026-12-04) | open |
 | 7 | Save failures are loud and bounded | S | safe | Part A PR #69 (merged 2026-12-04) | open |
-| 8 | Run-ending errors stay visible | M | safe | none | done, not run on the rig (PR #PR_NUMBER) |
+| 8 | Run-ending errors stay visible | M | safe | none | done, not run on the rig (PR #79) |
 | 9 | Silent sequence mishandling is announced | M | safe (warnings and failure-path checks) | Part A PR #69 (merged 2026-12-04) | open |
 | 10 | A test command and a gate that exist | M | safe | none | open |
 | 11 | Docs match the code | M | safe | 1 to 10 for the changelog | open |
@@ -182,7 +182,7 @@ changes.
   suppresses exceptions with no log, and repeated preview failures leave no trace after the first.
 - Class: safe.
 - Depends on: none.
-- Done: PR #PR_NUMBER: GUI-04 (an exception that ends the MDA thread, or a run that finished `errored` with no exception
+- Done: PR #79: GUI-04 (an exception that ends the MDA thread, or a run that finished `errored` with no exception
   reported, gives a sticky notice; the status bar keeps a "Last run: <outcome> at <time>" label until the next run ends),
   GUI-02 (`EXCEPTION_LOG` holds at most 200 entries as formatted text with the `__cause__` chain, the notification list
   is bounded to 200, `show_locals` only under `--debug`; a notice opens the traceback of its own error), GUI-05 (the
