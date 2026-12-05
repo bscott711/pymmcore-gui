@@ -29,7 +29,8 @@ least squares with an intercept, the matrix ``M`` in
 ``(dk, du, dv) = M @ (X, Y) + c`` using the stage positions *read back*. A small
 stage-plane tilt (``Dz != 0``) leaks into ``dk`` through ``du``; it is removed by
 ``m_k' = m_k + s (p cos(theta) / step) * m_u`` (fixed point) with ``s`` the
-:attr:`Geometry.row_sign` (``+1``: camera rows and galvo sweep run the same way).
+:attr:`Geometry.row_sign` (``-1``: camera rows and galvo sweep run opposite ways, the
+production rig with an ascending sweep).
 The sign is a rig fact; :func:`fit_calibration` also derives the result with the
 opposite sign and flags a result that depends on it. With the 2 x 2 matrix
 ``[[m_k'], [m_v]]`` (rows k' and v, columns X and Y)::
@@ -65,6 +66,8 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
 __all__ = [
+    "DESCENDING_SWEEP_NOTE",
+    "TILT_NOTE_REL",
     "BeadList",
     "CalibrationError",
     "CalibrationFit",
@@ -78,8 +81,10 @@ __all__ = [
     "find_beads",
     "fit_calibration",
     "from_json_dict",
+    "geometry_for_sweep",
     "reduce_volume",
     "strict_json",
+    "sweep_is_descending",
     "to_json_dict",
 ]
 
@@ -95,14 +100,19 @@ class Geometry:
     ``row_sign`` is ``+1`` when camera rows and the galvo sweep run the same way
     (``y = u p cos(theta) + k step``) and ``-1`` when they run opposite ways
     (``y = -u p cos(theta) + k step``). It only enters the tilt correction.
-    ``row_sign_confirmed`` is True once the sign has been checked on the
-    microscope; until then a result that depends on it is flagged.
+    The default ``-1``, confirmed, is the production deskew direction (it
+    renders every channel unsheared) and agrees with a check on raw volumes; it
+    holds for the default ascending sweep. A descending sweep, or a camera
+    mounted mirrored against the others, has the other sign: see
+    :func:`geometry_for_sweep`. ``row_sign_confirmed`` is True once the sign has
+    been checked on the microscope; a result that depends on an unconfirmed sign
+    is flagged.
     """
 
     pixel_um: float = 0.136
     theta_deg: float = 60.0
-    row_sign: int = 1
-    row_sign_confirmed: bool = False
+    row_sign: int = -1
+    row_sign_confirmed: bool = True
 
     def __post_init__(self) -> None:
         """Check the row sign."""
@@ -118,6 +128,48 @@ class Geometry:
     def sin_theta(self) -> float:
         """Sine of the light-sheet angle."""
         return math.sin(math.radians(self.theta_deg))
+
+
+def sweep_is_descending(
+    *, signed_step_um: float | None, amplitude_deg: float | None
+) -> bool:
+    """True when the record of a run shows a descending sweep.
+
+    Descending means a negative signed step or a negative amplitude; a missing
+    or non-finite value says nothing (the sweep is then taken as ascending).
+    """
+    return any(
+        v is not None and math.isfinite(v) and v < 0
+        for v in (signed_step_um, amplitude_deg)
+    )
+
+
+#: Said (first of the fit's warnings) when the record shows a descending sweep.
+DESCENDING_SWEEP_NOTE = (
+    "The galvo sweep of this run was descending (negative step or amplitude), the "
+    "reverse of the direction the sign of the tilt correction was established for: "
+    "the opposite sign is assumed and is not confirmed."
+)
+
+
+def geometry_for_sweep(
+    *,
+    signed_step_um: float | None,
+    amplitude_deg: float | None,
+    base: Geometry | None = None,
+) -> Geometry:
+    """The geometry to analyse a run with, from the sweep direction of its record.
+
+    An ascending or unknown sweep returns ``base`` (default :class:`Geometry`: the
+    confirmed sign). A descending sweep (negative signed step or amplitude)
+    reverses the direction the confirmed sign was established for, so it returns
+    ``base`` with ``row_sign=+1`` and ``row_sign_confirmed=False``: a result that
+    depends on the tilt correction is then flagged and cannot be accepted.
+    """
+    geom = base or Geometry()
+    if sweep_is_descending(signed_step_um=signed_step_um, amplitude_deg=amplitude_deg):
+        return dataclasses.replace(geom, row_sign=1, row_sign_confirmed=False)
+    return geom
 
 
 # --------------------------------------------------------------------------- #
@@ -896,6 +948,11 @@ def _wls(
     return beta, cov, res, chi2, design.shape[0] - design.shape[1]
 
 
+#: Above this relative change of the step (0.005 = 0.5 %) by the tilt correction
+#: alone, a confirmed-sign result carries an informational warning.
+TILT_NOTE_REL = 0.005
+
+
 def fit_calibration(
     stage_xy_um: NDArray[Any] | Sequence[Sequence[float]],
     shifts: Sequence[ShiftEstimate],
@@ -942,7 +999,8 @@ def fit_calibration(
     ``tilt_sign_matters`` is true when the sign is not confirmed
     (``geometry.row_sign_confirmed``) and the two signs differ by more than
     ``max(3 se / step, 0.5 %)``, which comes with a warning naming both
-    candidates.
+    candidates. With a confirmed sign, a tilt correction that changes the step by
+    more than :data:`TILT_NOTE_REL` only adds an informational warning.
 
     Raises
     ------
@@ -1127,6 +1185,13 @@ def fit_calibration(
             f"are {d0.step / float(deg_per_plane):.2f} and "
             f"{step_opp / float(deg_per_plane):.2f} um/deg. Reduce the tilt (level "
             "the sample) or confirm the sign."
+        )
+    correction_rel = abs(d0.step - step_raw) / d0.step
+    if geometry.row_sign_confirmed and correction_rel > TILT_NOTE_REL:
+        warns.append(
+            f"For information: the stage plane is tilted by {tilt_deg:.2f} deg and "
+            f"the tilt correction changes the step by {100 * correction_rel:.2f} %; "
+            "level the sample to make the result independent of this correction."
         )
     if se_step > se_warn_rel * d0.step:
         warns.append(

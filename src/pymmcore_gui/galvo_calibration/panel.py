@@ -7,8 +7,17 @@ and the restore report, and stores the slope only when the user confirms
 (:mod:`.acceptance`). Nothing is ever accepted automatically.
 
 The worker reports through a small relay ``QObject`` whose signals reach the
-panel queued on the GUI thread. The panel cancels a running sequence and waits
-for its worker (bounded) when it is closed, deleted, or the main window closes
+panel queued on the GUI thread. Every slot of such a report is a decorated Qt
+slot (``@Slot``), never a plain Python callable: PyQt6 connects a plain callable
+through a proxy object, and ``signal.disconnect(<Connection>)`` on any thread
+disables, for good and silently, a proxy another thread is connecting at that
+moment. pymmcore-plus disconnects that way on the MDA thread at the end of
+every run with an output handler (Qt signaler), so a plain connection made
+while an acquisition ends could never deliver. A decorated slot of a ``QObject``
+has no proxy.
+
+The panel cancels a running sequence and waits for its worker (bounded) when it
+is closed, deleted, or the main window closes
 (see :class:`~.plugin.CloseGuard`); the sequence restores the rig itself.
 """
 
@@ -25,7 +34,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from pymmcore_plus import CMMCorePlus
 
-from pymmcore_gui._qt.QtCore import QObject, Qt, Signal
+from pymmcore_gui._qt.QtCore import QObject, Qt, Signal, Slot
 from pymmcore_gui._qt.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
@@ -47,13 +56,16 @@ from pymmcore_gui.asi_z_stack.common import HardwareConstants
 from pymmcore_gui.asi_z_stack.engine import ASISPIMEngine
 from pymmcore_gui.galvo_calibration import acceptance, storage
 from pymmcore_gui.galvo_calibration.sequence import (
+    FOREIGN_STEP,
     MIN_SLICES,
+    WORST_CASE_STOP_S,
     CalibrationPlan,
     CalibrationRun,
     CalibrationSequence,
     Progress,
     RestoreStep,
     check_ready,
+    opm_mode_problem,
 )
 from pymmcore_gui.widgets._galvo_control import GalvoControlWidget
 
@@ -75,13 +87,22 @@ __all__ = [
 
 logger = logging.getLogger(__name__)
 
-#: Longest wait for the worker (cancel, then restore) on close or delete (s).
-CLOSE_WAIT_S = 30.0
+#: Slack (s) on top of the sequence's worst-case stop.
+_CLOSE_SLACK_S = 5.0
+#: Longest wait for the worker (cancel, then restore) on close or delete (s):
+#: longer than the worst case of the sequence's own stop, so the window never
+#: closes (and the devices unload) before the stage and galvo were put back.
+CLOSE_WAIT_S = WORST_CASE_STOP_S + _CLOSE_SLACK_S
 #: Default parent folder of the run folders.
 DEFAULT_OUT_DIR = Path.home() / "galvo_calibration"
 #: Above this relative difference (%) between the stage and pixel rulers the
 #: result asks the user to look before accepting.
 RULER_LOOK_PCT = 1.0
+#: What agreement of the two rulers does and does not show (always next to them).
+RULER_SCOPE_SENTENCE = (
+    "Agreement of the stage-referenced and the pixel-referenced result rules out "
+    "only a scale error common to both stage axes."
+)
 
 _DEFAULTS = CalibrationPlan(laser_config="", laser_group="", out_dir=DEFAULT_OUT_DIR)
 
@@ -95,6 +116,18 @@ _RESTORE_FAILED = {
     "laser_preset": "The laser preset could not be put back",
     "autoshutter": "The autoshutter could not be put back",
 }
+_RESTORE_FAILED_FALLBACK = "A step of putting the rig back failed"
+
+
+def _check_rig_line(step: RestoreStep) -> str:
+    """The prominent line for a restore step that failed (rich text)."""
+    e = html.escape
+    if step.step == FOREIGN_STEP:
+        # the detail is already a full sentence about what happened to whom
+        detail = step.detail[:1].upper() + step.detail[1:]
+        return f"<b>CHECK THE RIG: {e(detail)}.</b>"
+    what = _RESTORE_FAILED.get(step.step, f"{_RESTORE_FAILED_FALLBACK} ({step.step})")
+    return f"<b>CHECK THE RIG: {e(what)} ({e(step.detail)}).</b>"
 
 
 class _SequenceLike(Protocol):
@@ -130,6 +163,7 @@ class _MdaRelay(QObject):
 
     changed = Signal()
 
+    @Slot()
     def notify(self, *_: Any) -> None:
         """Runner callback (any thread)."""
         try:
@@ -230,12 +264,27 @@ class _Shown:
     reference_beads: dict[str, int] = field(default_factory=dict)
     matched_beads: dict[str, list[int]] = field(default_factory=dict)
     stored_status: str = ""
+    measured_at: str = ""
+
+    @property
+    def blockers(self) -> list[str]:
+        """Why this result cannot be accepted (empty: it can).
+
+        See :func:`~.acceptance.accept_blockers`; empty too when there is no fit.
+        """
+        if self.fit is None:
+            return []
+        run_status = self.stored_status if self.origin == "folder" else self.status
+        return acceptance.accept_blockers(
+            self.fit, run_status=run_status, missing=self.missing
+        )
 
     @property
     def acceptable(self) -> bool:
+        """A fit and a run folder to record, and nothing that forbids accepting."""
         if self.fit is None or self.run_dir is None:
             return False
-        return self.origin == "folder" or self.status == "completed"
+        return not self.blockers
 
 
 def _from_run(run: CalibrationRun) -> _Shown:
@@ -252,6 +301,7 @@ def _from_run(run: CalibrationRun) -> _Shown:
         restore=list(run.restore),
         reference_beads=dict(run.reference_beads),
         matched_beads=dict(run.matched_beads),
+        measured_at=run.measured_at,
     )
 
 
@@ -287,6 +337,7 @@ def _load_folder(path: Path) -> _Shown:
         reference_beads=dict(res.reference_beads),
         matched_beads=dict(res.matched_beads),
         stored_status=res.run_status,
+        measured_at=res.measured_at,
     )
 
 
@@ -535,8 +586,13 @@ class GalvoCalibrationPanel(QWidget):
     # ------------------------------------------------------------------ state
     @property
     def running(self) -> bool:
-        """True while a calibration run or a folder analysis is in progress."""
-        return self._job is not None and self._job.alive()
+        """True while a calibration run or a folder analysis is in progress.
+
+        From the start until its result has been taken over (``done`` delivered),
+        not only while the worker lives: in between, a new run would be orphaned
+        by the end of the old one.
+        """
+        return self._job is not None
 
     @property
     def shown(self) -> _Shown | None:
@@ -550,9 +606,11 @@ class GalvoCalibrationPanel(QWidget):
         self._update_derived()
         self._update_buttons()
 
+    @Slot()
     def _on_config_loaded(self, *_: Any) -> None:
         self.refresh()
 
+    @Slot()
     def _on_mda_changed(self, *_: Any) -> None:
         self._update_buttons()
 
@@ -634,7 +692,8 @@ class GalvoCalibrationPanel(QWidget):
         self.start_btn.setToolTip(
             ""
             if can_start or busy
-            else "Load the rig configuration (ASI SPIM engine and laser presets)"
+            else opm_mode_problem()
+            or "Load the rig configuration (ASI SPIM engine and laser presets)"
         )
         self.cancel_btn.setEnabled(busy and self._job_kind == "run")
         self.params.setEnabled(idle)
@@ -644,6 +703,8 @@ class GalvoCalibrationPanel(QWidget):
         self.accept_btn.setEnabled(
             idle and no_mda and shown is not None and shown.acceptable
         )
+        blockers = shown.blockers if shown is not None else []
+        self.accept_btn.setToolTip(" ".join(blockers))
         self.revert_btn.setEnabled(idle and no_mda)
         self.restore_btn.setEnabled(idle and no_mda)
 
@@ -745,6 +806,7 @@ class GalvoCalibrationPanel(QWidget):
         self.cancel_btn.setEnabled(False)
         self.progress_msg.setText("Cancelling, restoring the rig...")
 
+    @Slot(str, int, int)
     def _on_progress(self, message: str, done: int, total: int) -> None:
         total = max(int(total), 1)
         done = min(max(int(done), 0), total)
@@ -759,6 +821,7 @@ class GalvoCalibrationPanel(QWidget):
         ):
             self.progress_msg.setText(message)
 
+    @Slot(object)
     def _on_run_done(self, result: object) -> None:
         self._end_job()
         if isinstance(result, CalibrationRun):
@@ -801,6 +864,7 @@ class GalvoCalibrationPanel(QWidget):
         self.message.clear()
         return True
 
+    @Slot(object)
     def _on_load_done(self, result: object) -> None:
         self._end_job()
         self.progress.setRange(0, 1)
@@ -824,8 +888,7 @@ class GalvoCalibrationPanel(QWidget):
         lines: list[str] = []
         bad = [s for s in (shown.restore or []) if not s.ok]
         for s in bad:
-            what = _RESTORE_FAILED.get(s.step, f"Restore step {s.step} failed")
-            lines.append(f"<b>CHECK THE RIG: {e(what)} ({e(s.detail)}).</b>")
+            lines.append(_check_rig_line(s))
         if shown.origin == "folder":
             stored = f" (the run itself ended as '{e(shown.stored_status)}')"
             lines.append(
@@ -837,9 +900,16 @@ class GalvoCalibrationPanel(QWidget):
         if shown.error:
             lines.append(f"<b>Error:</b> {e(shown.error)}")
         fit = shown.fit
+        blockers = shown.blockers
+        if blockers:
+            lines.append("<b>Accept is not possible:</b>")
+            lines += [f"&nbsp;&nbsp;- {e(b)}" for b in blockers]
         if fit is not None:
             lines += self._fit_lines(fit, shown)
-        for w in shown.warnings:
+        warnings = list(shown.warnings)
+        if fit is not None:
+            warnings += [w for w in fit.warnings if w not in warnings]
+        for w in warnings:
             lines.append(f"Warning: {e(w)}")
         for m in shown.missing:
             lines.append(f"Missing: {e(m)}")
@@ -894,10 +964,12 @@ class GalvoCalibrationPanel(QWidget):
             f"{_num(fit.step_um_pixel_ref, '.5f')} um; measured pixel "
             f"{_num(fit.pixel_um_measured, '.5f')} um against the camera's "
             f"{pixel:g} um ({_num(pixel_pct, '+.2f')} %)",
-            f"The two rulers differ by {_num(ruler_pct, '+.2f')} %.{look}",
+            f"The two rulers differ by {_num(ruler_pct, '+.2f')} %.{look} "
+            f"{e(RULER_SCOPE_SENTENCE)}",
             f"Scan axis to stage X {_num(fit.scan_axis_to_stage_x_deg, '.2f')} deg; "
             f"axes {_num(fit.axes_orthogonality_deg, '.2f')} deg apart; stage tilt "
             f"{_num(fit.stage_tilt_deg, '.2f')} deg",
+            *self._tilt_sign_lines(fit),
             f"Fit residual rms: {_num(fit.residual_rms_planes, '.3f')} planes, "
             f"{_num(fit.residual_rms_px, '.3f')} px",
             f"Volumes {fit.n_volumes} (recorded {shown.n_volumes}){e(beads)}",
@@ -906,11 +978,31 @@ class GalvoCalibrationPanel(QWidget):
             e(compare),
         ]
 
+    @staticmethod
+    def _tilt_sign_lines(fit: CalibrationFit) -> list[str]:
+        """Both candidate slopes when the result depends on the tilt sign."""
+        if not fit.tilt_sign_matters:
+            return []
+        other = fit.step_um_opposite_row_sign / fit.deg_per_plane
+        used = fit.geometry.row_sign
+        return [
+            "<b>Tilt sign not confirmed:</b> the slope depends on whether the "
+            "camera rows run with the galvo sweep. Candidates: "
+            f"{_num(fit.slope_um_per_deg, '.3f')} um/deg (sign {used:+d}, shown "
+            f"above) and {_num(other, '.3f')} um/deg (sign {-used:+d})."
+        ]
+
     # ------------------------------------------------------- accept and undo
     def accept(self) -> bool:
         """Ask, then store the shown slope; True if it was stored."""
         shown = self._shown
-        if self.running or shown is None or not shown.acceptable:
+        if self.running or shown is None:
+            return False
+        blockers = shown.blockers
+        if blockers:
+            self.message.setText("Not accepted: " + " ".join(blockers))
+            return False
+        if not shown.acceptable:
             return False
         fit = shown.fit
         assert fit is not None and shown.run_dir is not None
@@ -921,10 +1013,19 @@ class GalvoCalibrationPanel(QWidget):
         warnings = (
             "\n".join(f"- {w}" for w in shown.warnings) if shown.warnings else "None."
         )
+        when = acceptance.parse_when(shown.measured_at)
+        measured = (
+            shown.measured_at
+            if when is not None
+            else "unknown (the time of the click is recorded)"
+        )
         text = (
             f"Now in use: {describe_in_use(status)}\n"
             f"New: {fit.slope_um_per_deg:.3f} +/- {fit.slope_se_um_per_deg:.3f} "
-            f"um/deg (stage ruler), sample '{shown.sample}'.\n\n"
+            "um/deg (stage ruler)\n"
+            f"Measured at: {measured}\n"
+            f"Sample: '{shown.sample}'\n"
+            f"Run folder: {shown.run_dir}\n\n"
             "Every later acquisition uses the new slope to turn the requested "
             "step into galvo angle, so requested steps become real steps. Data "
             "taken before keep the slope recorded with them.\n\n"
@@ -933,8 +1034,15 @@ class GalvoCalibrationPanel(QWidget):
         if not self._ask("Accept the measured slice slope?", text):
             self.message.setText("Not accepted.")
             return False
+        run_status = shown.stored_status if shown.origin == "folder" else shown.status
         outcome = acceptance.accept(
-            fit, run_dir=shown.run_dir, sample=shown.sample, mmc=self._mmc
+            fit,
+            run_dir=shown.run_dir,
+            sample=shown.sample,
+            mmc=self._mmc,
+            when=when,
+            run_status=run_status,
+            missing=shown.missing,
         )
         self._after_change(outcome)
         return outcome.ok
@@ -961,28 +1069,73 @@ class GalvoCalibrationPanel(QWidget):
             self.restore_from_folder(path)
 
     def restore_from_folder(self, path: str | Path) -> bool:
-        """Ask, then store again the slope accepted in ``path``."""
+        """Show what ``path`` holds, ask, then store again the slope accepted there.
+
+        With any problem in the file nothing is offered: the problems are shown
+        (dialog and message area) and nothing is stored.
+        """
         if self.running:
             return False
         folder = Path(path)
-        value = "?"
-        file = folder / storage.ACCEPTED_FILE if folder.is_dir() else folder
+        preview = acceptance.read_accepted(folder)
         try:
-            value = (
-                f"{float(storage.read_json(file)['record']['slope_um_per_deg']):.3f}"
+            in_use = describe_in_use(acceptance.current_status())
+        except Exception as e:
+            logger.exception("Could not read the slice calibration")
+            in_use = f"unknown ({e})"
+        if preview.problems or preview.record is None:
+            problems = preview.problems or ["The file holds no record."]
+            self.message.setText(
+                f"Cannot restore from {preview.path}: " + " ".join(problems)
             )
-        except Exception:
-            logger.debug("Could not preview %s", file, exc_info=True)
+            self._inform(
+                "Cannot restore an accepted slice slope",
+                self._describe_accepted(preview, in_use)
+                + "\n\nProblems:\n"
+                + "\n".join(f"- {p}" for p in problems)
+                + "\n\nNothing was changed.",
+            )
+            return False
         text = (
-            f"Restore the slope {value} um/deg accepted in {folder}?\n\n"
-            "Every later acquisition uses it. Data taken before keep the slope "
-            "recorded with them."
+            self._describe_accepted(preview, in_use)
+            + "\n\nEvery later acquisition uses it. Data taken before keep the "
+            "slope recorded with them."
         )
         if not self._ask("Restore an accepted slice slope?", text):
             return False
-        outcome = acceptance.restore_from_file(folder, mmc=self._mmc)
+        outcome = acceptance.restore_from_file(preview.path, mmc=self._mmc)
         self._after_change(outcome)
         return outcome.ok
+
+    @staticmethod
+    def _describe_accepted(preview: acceptance.AcceptedPreview, in_use: str) -> str:
+        """What an ``accepted.json`` holds, for the restore dialog."""
+        rec = preview.record
+        if rec is None:
+            slope = "no record"
+            lines = []
+        else:
+            unc = (
+                ""
+                if rec.uncertainty_um_per_deg is None
+                else f" +/- {rec.uncertainty_um_per_deg:.3f}"
+            )
+            slope = f"{rec.slope_um_per_deg:.3f}{unc} um/deg"
+            lines = [
+                f"Measured at: {rec.measured_at or 'unknown'}",
+                f"Sample: {rec.sample or 'unknown'}",
+                f"Method: {rec.method or 'unknown'}",
+            ]
+        return "\n".join(
+            [
+                f"File: {preview.path}",
+                f"Slope: {slope}",
+                *lines,
+                f"Accepted at: {preview.accepted_at or 'unknown'}",
+                f"Run folder: {preview.run_dir or 'unknown'}",
+                f"Now in use: {in_use}",
+            ]
+        )
 
     def _after_change(self, outcome: acceptance.AcceptOutcome) -> None:
         parts: list[str] = []
@@ -1031,6 +1184,19 @@ class GalvoCalibrationPanel(QWidget):
         box.setDefaultButton(QMessageBox.StandardButton.Cancel)
         try:
             return box.exec() == QMessageBox.StandardButton.Yes
+        finally:
+            box.deleteLater()
+
+    def _inform(self, title: str, text: str) -> None:
+        """Tell the user something, with OK as the only way on."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle(title)
+        box.setText(title)
+        box.setInformativeText(text)
+        box.setStandardButtons(QMessageBox.StandardButton.Ok)
+        try:
+            box.exec()
         finally:
             box.deleteLater()
 

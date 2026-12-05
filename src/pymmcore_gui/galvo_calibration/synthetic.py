@@ -5,8 +5,9 @@ light-sheet angle ``theta`` and true galvo step ``step`` the raw voxel of that
 bead is ``v = x / p``, ``u = z / (p sin(theta))``,
 ``k = (y - s u p cos(theta)) / step`` (see the analysis module) with ``s`` the
 ``row_sign`` argument: ``+1`` when camera rows and the galvo sweep run the same
-way, ``-1`` when they run opposite ways. It describes the simulated rig and is
-independent of ``Geometry.row_sign``, the sign the analysis assumes.
+way, ``-1`` (the default, as on the real rig) when they run opposite ways. It
+describes the simulated rig and is independent of ``Geometry.row_sign``, the
+sign the analysis assumes.
 Moving the stage displaces every bead by a lab vector built from the stage move
 by :func:`stage_displacement` (rotation ``phi`` against the sample axes, optional
 mirror, tilt of the stage plane).
@@ -94,7 +95,7 @@ def make_bead_field(
     tilt_azimuth_deg: float = 20.0,
     depth_margin_px: float = 10.0,
     amplitudes: NDArray[np.float64] | None = None,
-    row_sign: int = 1,
+    row_sign: int = -1,
 ) -> BeadField:
     """Random beads, about ``n_in_view`` of them inside the reference volume.
 
@@ -178,7 +179,7 @@ def render_volume(
     noise_sigma: float = 4.45,
     adu_per_photon: float | None = None,
     saturation: float = 4095.0,
-    row_sign: int = 1,
+    row_sign: int = -1,
 ) -> NDArray[np.uint16]:
     """Render a ``(n_planes, rows, cols)`` uint16 volume of the bead field.
 
@@ -246,7 +247,7 @@ def simulate_run(
     stage_scale: float = 1.0,
     readback_sigma_um: float = 0.0,
     geometry: Geometry = Geometry(),  # noqa: B008
-    row_sign: int = 1,
+    row_sign: int = -1,
     **render_kwargs: float | None,
 ) -> tuple[NDArray[np.float64], list[VolumeProjections]]:
     """Render a reference-plus-moves experiment and reduce each volume.

@@ -8,15 +8,21 @@ worker thread; results are checked against the fake's true step of 0.455 um
 
 from __future__ import annotations
 
+import dataclasses
+import enum
 import gc
+import html
 import importlib.util
 import json
+import math
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
+import numpy as np
 import pytest
 
 from pymmcore_gui._qt.QtCore import QCoreApplication, QEvent, QObject, Signal
@@ -28,9 +34,24 @@ from pymmcore_gui.asi_z_stack.slice_calibration import (
 )
 from pymmcore_gui.galvo_calibration import acceptance, storage
 from pymmcore_gui.galvo_calibration import panel as panel_module
+from pymmcore_gui.galvo_calibration.analysis import (
+    Geometry,
+    ShiftEstimate,
+    fit_calibration,
+)
 from pymmcore_gui.galvo_calibration.panel import GalvoCalibrationPanel
 from pymmcore_gui.galvo_calibration.plugin import CloseGuard
-from pymmcore_gui.galvo_calibration.sequence import CalibrationSequence
+from pymmcore_gui.galvo_calibration.sequence import (
+    DEFAULT_JOIN_TIMEOUT_S,
+    EPI_MODE_MESSAGE,
+    FOREIGN_SENTENCE,
+    FOREIGN_STEP,
+    RESTORE_MARGIN_S,
+    WORST_CASE_STOP_S,
+    CalibrationSequence,
+    RestoreStep,
+)
+from pymmcore_gui.galvo_calibration.sequence import Progress as Progress_
 from pymmcore_gui.widgets._galvo_control import GalvoControlWidget
 
 if TYPE_CHECKING:
@@ -102,14 +123,11 @@ def _record_threads(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Any, boo
 
 @pytest.fixture
 def rig(monkeypatch: pytest.MonkeyPatch) -> Iterator[Any]:
-    # The runner of the fake rig gets plain psygnal events, not the Qt signaler
-    # ``auto`` picks while a QApplication exists. The Qt signaler's connections
-    # are made from the MDA thread while the test's event loop spins, and under
-    # CPU load that stalled the loop for good (the GUI thread idle in poll with
-    # no timer firing) in about half of the runs of this file. The panel does
-    # not depend on the backend: it takes the runner's events through a relay.
-    monkeypatch.setenv("PYMM_SIGNALS_BACKEND", "psygnal")
+    # The runner of the fake rig uses the Qt signaler, as in the application
+    # (``pymmcore_gui`` sets ``PYMM_SIGNALS_BACKEND=qt``).
+    monkeypatch.setenv("PYMM_SIGNALS_BACKEND", "qt")
     with fakes.FakeRig() as r:
+        assert isinstance(r.core.mda.events, QObject), "not the Qt signaler"
         r.core.events = _Events()
         yield r
     del r
@@ -180,9 +198,30 @@ def _panel(
     return panel
 
 
+def _wait_until(
+    condition: Callable[[], bool], timeout_ms: int = RUN_TIMEOUT_MS
+) -> None:
+    """Process events until ``condition()`` holds; AssertionError at the timeout.
+
+    Not ``qtbot.waitUntil``: that connects a new ``QTimer`` to a Python callable
+    every 10 ms, and PyQt6 can kill such a connection while it is being made
+    if another thread disconnects a signal by its ``Connection`` object at that
+    moment, which the MDA thread does at the end of every run with the Qt
+    signaler (``pymmcore_plus._util.listeners_connected``). The dead timer then
+    never ends pytest-qt's event loop. This loop makes no connection.
+    """
+    deadline = time.monotonic() + timeout_ms / 1000.0
+    while True:
+        QCoreApplication.processEvents()
+        if condition():
+            return
+        assert time.monotonic() < deadline, f"not reached within {timeout_ms} ms"
+        time.sleep(0.005)
+
+
 def _wait_idle(qtbot: QtBot, panel: GalvoCalibrationPanel) -> None:
-    qtbot.waitUntil(lambda: not panel.running, timeout=RUN_TIMEOUT_MS)
-    qtbot.waitUntil(lambda: panel.shown is not None, timeout=RUN_TIMEOUT_MS)
+    _wait_until(lambda: not panel.running)
+    _wait_until(lambda: panel.shown is not None)
 
 
 def _run(qtbot: QtBot, rig: Any, panel: GalvoCalibrationPanel) -> Any:
@@ -207,6 +246,17 @@ def _answer(panel: GalvoCalibrationPanel, yes: bool) -> list[tuple[str, str]]:
 
     panel._ask = ask  # type: ignore[method-assign]
     return asked
+
+
+def _tell(panel: GalvoCalibrationPanel) -> list[tuple[str, str]]:
+    """Record the notices (OK-only boxes) instead of showing them."""
+    told: list[tuple[str, str]] = []
+
+    def inform(title: str, text: str) -> None:
+        told.append((title, text))
+
+    panel._inform = inform  # type: ignore[method-assign]
+    return told
 
 
 # --------------------------------------------------------------------------- #
@@ -438,13 +488,13 @@ def test_runner_events_reach_the_panel_on_the_gui_thread(
     events = rig.core.mda.events
     thread = threading.Thread(
         target=lambda: (
-            events.sequenceStarted.emit(None),
+            events.sequenceStarted.emit(None, {}),
             events.sequenceFinished.emit(None),
         )
     )
     thread.start()
     thread.join()
-    qtbot.waitUntil(lambda: len(seen) == 2, timeout=10_000)
+    _wait_until(lambda: len(seen) == 2, 10_000)
     assert seen == [True, True]
     assert panel.start_btn.isEnabled()
 
@@ -473,6 +523,73 @@ def test_settings_file_not_holding_the_value_is_shown(
     assert str(written) in panel.message.text()
 
 
+class _OtherSignals(QObject):
+    """An object that has nothing to do with the panel."""
+
+    changed = Signal()
+
+
+class _InstantSequence:
+    """Reports one step and ends at once (no rig, no MDA)."""
+
+    def __init__(self, on_progress: Callable[[Progress], None]) -> None:
+        self._on_progress = on_progress
+
+    def run(self) -> Any:
+        self._on_progress(Progress_("one step", 1, 2))
+        return "no run"
+
+    def cancel(self) -> None:
+        pass
+
+
+def test_reports_arrive_while_another_thread_disconnects_by_connection(
+    rig: Any, window: QWidget, made: list[GalvoCalibrationPanel], tmp_path: Path
+) -> None:
+    """The worker's reports do not go through a PyQt slot proxy.
+
+    In PyQt6 ``signal.disconnect(<Connection>)`` on any thread disables the
+    proxy of a connection to a Python callable that another thread is making at
+    that moment, for good and without an error. The MDA thread disconnects that
+    way at the end of every run (Qt signaler), so a report connected while an
+    acquisition ends could be lost; decorated slots have no proxy.
+    """
+    panel = _panel(rig, window, made, tmp_path)  # built before the hammer starts
+    panel._sequence_factory = lambda mmc, plan, on_progress: _InstantSequence(
+        on_progress
+    )
+    stop = threading.Event()
+    cycles = [0]
+
+    def hammer() -> None:
+        other = _OtherSignals()
+
+        def slot() -> None:
+            pass
+
+        while not stop.is_set():
+            other.changed.disconnect(other.changed.connect(slot))
+            # this thread has no event loop: free its dead proxies now, or
+            # they pile up until the thread ends
+            QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete.value)
+            cycles[0] += 1
+
+    thread = threading.Thread(target=hammer, name="hammer", daemon=True)
+    thread.start()
+    try:
+        _wait_until(lambda: cycles[0] > 100, 10_000)
+        for i in range(100):
+            assert panel.start(), i
+            _wait_until(lambda: panel.progress.format() == "failed", 10_000)
+            assert (panel.progress.value(), panel.progress.maximum()) == (1, 2), i
+            assert not panel.running
+            assert panel.load_run_folder(tmp_path / "missing"), i
+            _wait_until(lambda: panel.progress.format() == "idle", 10_000)
+    finally:
+        stop.set()
+        thread.join()
+
+
 # --------------------------------------------------------------------------- #
 # cancel, failure, refusal
 # --------------------------------------------------------------------------- #
@@ -488,7 +605,7 @@ def test_cancel_during_a_run_restores_and_returns_to_idle(
     rig.pause_at = (1, 20)
     panel = _panel(rig, window, made, tmp_path)
     assert panel.start()
-    qtbot.waitUntil(rig.paused.is_set, timeout=RUN_TIMEOUT_MS)
+    _wait_until(rig.paused.is_set)
     panel.cancel_btn.click()
     assert panel.progress_msg.text() == "Cancelling, restoring the rig..."
     assert not panel.cancel_btn.isEnabled()
@@ -650,8 +767,11 @@ def test_revert_to_nominal_and_restore_from_folder(
     assert "measured" in panel.status_label.text()
     assert stub.refreshes == 3
 
+    told = _tell(panel)
+    asked = _answer(panel, yes=True)
     assert panel.restore_from_folder(tmp_path) is False  # no accepted.json
     assert "Cannot restore" in panel.message.text()
+    assert asked == [] and len(told) == 1  # a notice, no question
     assert slice_calibration().slope_um_per_deg == measured
 
 
@@ -672,7 +792,7 @@ def _start_and_hold(
     assert panel.start()
     assert panel._job is not None
     thread = panel._job.thread
-    qtbot.waitUntil(rig.paused.is_set, timeout=RUN_TIMEOUT_MS)
+    _wait_until(rig.paused.is_set)
     assert thread.is_alive()
     return panel, thread
 
@@ -731,3 +851,535 @@ def test_closing_the_main_window_while_running_restores_first(
     assert seen == [(False, [])]
     rig.join_threads()
     assert rig.lasers_off_last()
+
+
+# --------------------------------------------------------------------------- #
+# running means a job is held, not only a live worker (review S2)
+# --------------------------------------------------------------------------- #
+
+
+def test_running_holds_until_the_result_is_taken_over(
+    rig: Any, window: QWidget, made: list[GalvoCalibrationPanel], tmp_path: Path
+) -> None:
+    """Between the death of the worker and the delivery of ``done`` a Start must
+    not begin a second run: the end of the first would orphan it."""
+    panel = _panel(rig, window, made, tmp_path)
+    built: list[_InstantSequence] = []
+
+    def factory(
+        mmc: Any, plan: Any, on_progress: Callable[[Progress_], None]
+    ) -> _InstantSequence:
+        built.append(_InstantSequence(on_progress))
+        return built[-1]
+
+    panel._sequence_factory = factory  # type: ignore[assignment]
+    assert panel.start()
+    job = panel._job
+    assert job is not None
+    job.thread.join(10.0)  # the worker is gone; no event has been processed yet
+    assert not job.alive()
+    assert panel.running
+    assert panel.start() is False
+    assert panel.load_run_folder(tmp_path) is False
+    panel.refresh()
+    assert not panel.start_btn.isEnabled()
+    assert not panel.load_btn.isEnabled()
+    assert len(built) == 1
+    _wait_until(lambda: not panel.running)  # done delivered, job taken over
+    assert panel.shown is not None
+    assert panel.start_btn.isEnabled()
+    assert panel.start()  # now a new one may start
+    assert len(built) == 2
+    _wait_until(lambda: not panel.running)
+
+
+# --------------------------------------------------------------------------- #
+# Accept only when nothing forbids it (review: blockers reach the panel)
+# --------------------------------------------------------------------------- #
+
+
+def _edited_run_json(run_dir: Path, **changes: Any) -> None:
+    path = run_dir / storage.RUN_FILE
+    data = json.loads(path.read_text())
+    data.update(changes)
+    path.write_text(json.dumps(data))
+
+
+def _viewer(
+    qtbot: QtBot, window: QWidget, made: list[GalvoCalibrationPanel], folder: Path
+) -> GalvoCalibrationPanel:
+    viewer = GalvoCalibrationPanel(mmcore=_bare_core([]), parent=window)
+    made.append(viewer)
+    assert viewer.load_run_folder(folder)
+    _wait_idle(qtbot, viewer)
+    return viewer
+
+
+def test_accept_is_disabled_for_a_folder_that_did_not_complete(
+    qtbot: QtBot,
+    rig: Any,
+    window: QWidget,
+    made: list[GalvoCalibrationPanel],
+    tmp_path: Path,
+) -> None:
+    panel = _panel(rig, window, made, tmp_path)
+    shown = _run(qtbot, rig, panel)
+    assert shown.run_dir is not None
+    _edited_run_json(shown.run_dir, status="cancelled")
+    viewer = _viewer(qtbot, window, made, shown.run_dir)
+    assert viewer.shown is not None and viewer.shown.fit is not None
+    assert not viewer.accept_btn.isEnabled()
+    text = viewer.result_label.text()
+    assert "Accept is not possible" in text
+    # in the area, not only in a tooltip (the area is rich text: quotes escaped)
+    assert html.escape("ended as 'cancelled', not 'completed'") in text
+    assert "ended as 'cancelled'" in viewer.accept_btn.toolTip()
+    asked = _answer(viewer, yes=True)
+    assert viewer.accept() is False
+    assert asked == []
+    assert slice_calibration().slope_um_per_deg == NOMINAL_SLICE_SLOPE_UM_PER_DEG
+    assert _accepted_files(tmp_path) == []
+
+
+def test_accept_is_disabled_for_a_folder_with_missing_files(
+    qtbot: QtBot,
+    rig: Any,
+    window: QWidget,
+    made: list[GalvoCalibrationPanel],
+    tmp_path: Path,
+) -> None:
+    panel = _panel(rig, window, made, tmp_path)
+    shown = _run(qtbot, rig, panel)
+    assert shown.run_dir is not None
+    (shown.run_dir / storage.RESULT_FILE).unlink()
+    viewer = _viewer(qtbot, window, made, shown.run_dir)
+    assert viewer.shown is not None and viewer.shown.fit is not None
+    assert not viewer.accept_btn.isEnabled()
+    text = viewer.result_label.text()
+    assert "Accept is not possible" in text
+    assert "The run folder is incomplete" in text
+    assert "There is no result.json." in text
+
+
+def test_accept_is_disabled_while_the_tilt_sign_is_unconfirmed(
+    qtbot: QtBot,
+    rig: Any,
+    window: QWidget,
+    made: list[GalvoCalibrationPanel],
+    tmp_path: Path,
+) -> None:
+    panel = _panel(rig, window, made, tmp_path)
+    shown = _run(qtbot, rig, panel)
+    assert shown.fit is not None and panel.accept_btn.isEnabled()
+    other = shown.fit.step_um * 1.02
+    fit = dataclasses.replace(
+        shown.fit, tilt_sign_matters=True, step_um_opposite_row_sign=other
+    )
+    panel._show(dataclasses.replace(shown, fit=fit))
+    panel._update_buttons()
+    assert not panel.accept_btn.isEnabled()
+    text = panel.result_label.text()
+    assert "Accept is not possible" in text
+    assert "has not been confirmed" in text
+    # both candidates, in the blocker and in the fit lines
+    other_slope = other / fit.deg_per_plane
+    assert text.count(f"{other_slope:.2f}") >= 1
+    assert "Tilt sign not confirmed" in text
+    assert f"{other_slope:.3f} um/deg" in text
+    assert f"{fit.slope_um_per_deg:.3f} um/deg" in text
+    assert panel.accept() is False
+
+
+def test_a_clean_result_shows_no_blocker_and_accept_is_open(
+    qtbot: QtBot,
+    rig: Any,
+    window: QWidget,
+    made: list[GalvoCalibrationPanel],
+    tmp_path: Path,
+) -> None:
+    panel = _panel(rig, window, made, tmp_path)
+    _run(qtbot, rig, panel)
+    assert panel.accept_btn.isEnabled()
+    assert panel.accept_btn.toolTip() == ""
+    assert "Accept is not possible" not in panel.result_label.text()
+
+
+def test_accept_records_the_measurement_time_and_shows_it(
+    qtbot: QtBot,
+    rig: Any,
+    window: QWidget,
+    made: list[GalvoCalibrationPanel],
+    tmp_path: Path,
+) -> None:
+    panel = _panel(rig, window, made, tmp_path)
+    shown = _run(qtbot, rig, panel)
+    assert shown.fit is not None and shown.measured_at  # the last volume's time
+    assert storage.parse_time(shown.measured_at) is not None
+    shown.measured_at = "2026-01-02T03:04:05+00:00"  # long ago: not the click time
+    asked = _answer(panel, yes=True)
+    assert panel.accept()
+    body = asked[0][1]
+    fit = shown.fit
+    assert f"{fit.slope_um_per_deg:.3f} +/- {fit.slope_se_um_per_deg:.3f}" in body
+    assert "Measured at: 2026-01-02T03:04:05+00:00" in body
+    assert "Sample: 'synthetic beads'" in body
+    assert "Now in use: 100.000 um/deg (nominal, never measured)" in body
+    assert str(shown.run_dir) in body
+    stored = slice_calibration()
+    when = storage.parse_time(stored.measured_at)
+    assert when is not None
+    assert when == storage.parse_time("2026-01-02T03:04:05+00:00")
+
+
+def test_accept_of_an_unknown_measurement_time_says_so(
+    qtbot: QtBot,
+    rig: Any,
+    window: QWidget,
+    made: list[GalvoCalibrationPanel],
+    tmp_path: Path,
+) -> None:
+    panel = _panel(rig, window, made, tmp_path)
+    shown = _run(qtbot, rig, panel)
+    shown.measured_at = ""
+    asked = _answer(panel, yes=False)
+    assert panel.accept() is False
+    assert "Measured at: unknown (the time of the click is recorded)" in asked[0][1]
+
+
+def test_a_loaded_folder_is_accepted_with_its_own_measurement_time(
+    qtbot: QtBot,
+    rig: Any,
+    window: QWidget,
+    made: list[GalvoCalibrationPanel],
+    tmp_path: Path,
+) -> None:
+    panel = _panel(rig, window, made, tmp_path)
+    shown = _run(qtbot, rig, panel)
+    assert shown.run_dir is not None
+    run = storage.load_run(shown.run_dir)
+    volumes = run.run["volumes"]
+    for v in volumes:
+        v["time"] = "2026-03-04T05:06:07+00:00"
+    _edited_run_json(shown.run_dir, volumes=volumes)
+    viewer = _viewer(qtbot, window, made, shown.run_dir)
+    assert viewer.shown is not None
+    assert viewer.shown.measured_at == "2026-03-04T05:06:07+00:00"
+    asked = _answer(viewer, yes=True)
+    assert viewer.accept()
+    assert "Measured at: 2026-03-04T05:06:07+00:00" in asked[0][1]
+    when = storage.parse_time(slice_calibration().measured_at)
+    assert when == storage.parse_time("2026-03-04T05:06:07+00:00")
+
+
+# --------------------------------------------------------------------------- #
+# restore from a folder: preview first (review S3)
+# --------------------------------------------------------------------------- #
+
+
+def _accepted_folder(
+    qtbot: QtBot,
+    rig: Any,
+    window: QWidget,
+    made: list[GalvoCalibrationPanel],
+    tmp_path: Path,
+) -> tuple[GalvoCalibrationPanel, Path, float]:
+    panel = _panel(rig, window, made, tmp_path)
+    shown = _run(qtbot, rig, panel)
+    assert shown.run_dir is not None
+    _answer(panel, yes=True)
+    assert panel.accept()
+    slope = slice_calibration().slope_um_per_deg
+    return panel, shown.run_dir, slope
+
+
+def test_restore_shows_what_the_file_holds_before_anything_changes(
+    qtbot: QtBot,
+    rig: Any,
+    window: QWidget,
+    made: list[GalvoCalibrationPanel],
+    tmp_path: Path,
+) -> None:
+    panel, run_dir, slope = _accepted_folder(qtbot, rig, window, made, tmp_path)
+    _answer(panel, yes=True)
+    assert panel.revert_to_nominal()
+    asked = _answer(panel, yes=False)
+    assert panel.restore_from_folder(run_dir) is False
+    assert len(asked) == 1
+    title, body = asked[0]
+    assert "Restore" in title
+    rec = storage.read_json(run_dir / storage.ACCEPTED_FILE)
+    assert f"File: {run_dir / storage.ACCEPTED_FILE}" in body
+    assert f"Slope: {slope:.3f} +/- " in body
+    assert f"Measured at: {rec['record']['measured_at']}" in body
+    assert "Sample: synthetic beads" in body
+    assert f"Method: {acceptance.METHOD_NAME}" in body
+    assert f"Accepted at: {rec['accepted_at']}" in body
+    assert f"Run folder: {rec['run_dir']}" in body
+    assert "Now in use: 100.000 um/deg (nominal, never measured)" in body
+    # nothing was changed by looking
+    assert slice_calibration().slope_um_per_deg == NOMINAL_SLICE_SLOPE_UM_PER_DEG
+
+
+@pytest.mark.parametrize(
+    ("edit", "words"),
+    [
+        (lambda d: d["record"].update(method="typed by hand"), "not made by this"),
+        (lambda d: d.update(format_version=99), "newer than"),
+        (lambda d: d["record"].update(measured_at="next year"), "not a date"),
+        (lambda d: d["record"].update(slope_um_per_deg=5000.0), "not plausible"),
+    ],
+    ids=["method", "version", "date", "slope"],
+)
+def test_restore_with_problems_shows_them_and_offers_no_way_to_proceed(
+    qtbot: QtBot,
+    rig: Any,
+    window: QWidget,
+    made: list[GalvoCalibrationPanel],
+    tmp_path: Path,
+    edit: Callable[[dict[str, Any]], Any],
+    words: str,
+) -> None:
+    panel, run_dir, _ = _accepted_folder(qtbot, rig, window, made, tmp_path)
+    _answer(panel, yes=True)
+    assert panel.revert_to_nominal()
+    path = run_dir / storage.ACCEPTED_FILE
+    data = storage.read_json(path)
+    edit(data)
+    path.write_text(json.dumps(data))
+    asked = _answer(panel, yes=True)  # would confirm, if it were asked
+    told = _tell(panel)
+    assert panel.restore_from_folder(run_dir) is False
+    assert asked == []  # no question, so no way to say yes
+    assert len(told) == 1
+    assert words in told[0][1]
+    assert "Problems:" in told[0][1]
+    assert "Nothing was changed." in told[0][1]
+    assert words in panel.message.text()
+    assert slice_calibration().slope_um_per_deg == NOMINAL_SLICE_SLOPE_UM_PER_DEG
+
+
+# --------------------------------------------------------------------------- #
+# the restore report is shown at the top (review: never only in the log)
+# --------------------------------------------------------------------------- #
+
+
+def _bare_shown(restore: list[RestoreStep]) -> panel_module._Shown:
+    return panel_module._Shown(
+        origin="run",
+        status="completed",
+        error="",
+        fit=None,
+        camera="",
+        run_dir=None,
+        sample="",
+        n_volumes=0,
+        restore=restore,
+    )
+
+
+def test_a_foreign_acquisition_during_the_restore_is_the_first_thing_shown(
+    window: QWidget,
+) -> None:
+    panel = GalvoCalibrationPanel(mmcore=_bare_core([]), parent=window)
+    steps = [
+        RestoreStep("lasers_off", True, "all lasers off"),
+        RestoreStep(FOREIGN_STEP, False, FOREIGN_SENTENCE),
+    ]
+    text = panel.result_html(_bare_shown(steps))
+    first = text.split("<br>")[0]
+    assert first.startswith("<b>CHECK THE RIG: Another acquisition was running")
+    assert (
+        "lasers were switched off and the stage and galvo were moved under it" in first
+    )
+    assert "discard that acquisition" in first
+    assert text.index("CHECK THE RIG") < text.index("Status:")
+    assert f"{FOREIGN_STEP}: <b>FAILED</b>" in text  # and in the report below
+
+
+def test_every_failed_restore_step_is_shown_at_the_top(window: QWidget) -> None:
+    panel = GalvoCalibrationPanel(mmcore=_bare_core([]), parent=window)
+    steps = [
+        RestoreStep("acquisition", False, "the volume did not stop within 30 s"),
+        RestoreStep("lasers_off", True, "all lasers off"),
+        RestoreStep("stage", False, "back at (1.00, 2.00), 5.00 um from the start"),
+        RestoreStep("some_new_step", False, "boom"),
+    ]
+    lines = panel.result_html(_bare_shown(steps)).split("<br>")
+    top = list(lines[:3])
+    assert all(x.startswith("<b>CHECK THE RIG:") for x in top)
+    assert "The calibration volume could not be stopped" in top[0]
+    assert "The stage could not be put back" in top[1]
+    assert "some_new_step" in top[2] and "boom" in top[2]
+    assert not any("CHECK THE RIG" in x for x in lines[3:])
+    # no failure, no block
+    ok = panel.result_html(_bare_shown([RestoreStep("stage", True, "")]))
+    assert "CHECK THE RIG" not in ok
+
+
+# --------------------------------------------------------------------------- #
+# what the result area says
+# --------------------------------------------------------------------------- #
+
+
+def test_the_two_rulers_line_says_what_their_agreement_rules_out(
+    qtbot: QtBot,
+    rig: Any,
+    window: QWidget,
+    made: list[GalvoCalibrationPanel],
+    tmp_path: Path,
+) -> None:
+    panel = _panel(rig, window, made, tmp_path)
+    _run(qtbot, rig, panel)
+    line = _line(panel.result_label.text(), "The two rulers differ by")
+    assert panel_module.RULER_SCOPE_SENTENCE in line
+    assert "rules out only a scale error common to both stage axes" in line
+    assert "stage-referenced" in line and "pixel-referenced" in line
+
+
+def test_every_warning_of_the_fit_is_shown(
+    qtbot: QtBot,
+    rig: Any,
+    window: QWidget,
+    made: list[GalvoCalibrationPanel],
+    tmp_path: Path,
+) -> None:
+    panel = _panel(rig, window, made, tmp_path)
+    shown = _run(qtbot, rig, panel)
+    assert shown.fit is not None
+    fit = dataclasses.replace(
+        shown.fit, warnings=("First fit warning.", "Second fit warning.")
+    )
+    # the run's own list lacks them (a loaded folder or an older record)
+    panel._show(dataclasses.replace(shown, fit=fit, warnings=["Run warning."]))
+    lines = panel.result_label.text().split("<br>")
+    assert "Warning: Run warning." in lines
+    assert "Warning: First fit warning." in lines
+    assert "Warning: Second fit warning." in lines
+    # once each when both lists hold one
+    panel._show(dataclasses.replace(shown, fit=fit, warnings=["First fit warning."]))
+    assert panel.result_label.text().count("First fit warning.") == 1
+
+
+def test_the_informational_tilt_warning_reaches_the_panel(
+    window: QWidget, tmp_path: Path
+) -> None:
+    # a real fit of exact shifts at 1 deg stage tilt along the scan axis
+    g = Geometry()
+    pos = np.asarray(
+        [(0, 0), (10, 0), (-10, 0), (0, 10), (0, -10), (20, 0), (0, 20), (0, 0)],
+        dtype=float,
+    )
+    tilt = math.tan(math.radians(1.0))
+    shifts = []
+    for x, y in pos[1:]:
+        du = tilt * y / (g.pixel_um * g.sin_theta)
+        dk = (y + du * g.pixel_um * g.cos_theta) / 0.455  # rows against the sweep
+        shifts.append(
+            ShiftEstimate(
+                dk=dk,
+                du=du,
+                dv=x / g.pixel_um,
+                se_dk=0.01,
+                se_du=0.01,
+                se_dv=0.01,
+                n_beads=30,
+                n_beads_ku=20,
+                dk_ku=dk,
+                dk_disagreement=0.0,
+                n_ref_beads=30,
+                n_moved_beads=30,
+                vote_ratio=0.1,
+            )
+        )
+    fit = fit_calibration(pos, shifts, deg_per_plane=0.005, nominal_step_um=0.5)
+    panel = GalvoCalibrationPanel(mmcore=_bare_core([]), parent=window)
+    shown = panel_module._Shown(
+        origin="run",
+        status="completed",
+        error="",
+        fit=fit,
+        camera="c",
+        run_dir=tmp_path,
+        sample="s",
+        n_volumes=8,
+    )
+    text = panel.result_html(shown)
+    assert "level the sample to make the result independent of this correction" in text
+    assert f"{fit.stage_tilt_deg:.2f} deg" in text
+    assert shown.blockers == []  # informational only
+
+
+# --------------------------------------------------------------------------- #
+# close wait (review N4) and the EPI mode (check_ready reaches the panel)
+# --------------------------------------------------------------------------- #
+
+
+def test_the_close_wait_exceeds_the_sequences_worst_case_stop() -> None:
+    import inspect
+
+    default_join = inspect.signature(CalibrationSequence).parameters["join_timeout_s"]
+    assert default_join.default == DEFAULT_JOIN_TIMEOUT_S
+    # a volume that will not stop costs a join after its timeout and one in the
+    # restore, then the rest of the restore
+    assert WORST_CASE_STOP_S >= 2 * DEFAULT_JOIN_TIMEOUT_S + RESTORE_MARGIN_S
+    assert panel_module.CLOSE_WAIT_S > WORST_CASE_STOP_S
+    assert panel_module.CLOSE_WAIT_S > DEFAULT_JOIN_TIMEOUT_S
+
+
+class _ScopeMode(enum.Enum):
+    OPM = "opm"
+    EPI = "epi"
+
+
+def _install_scope_mode(monkeypatch: pytest.MonkeyPatch, mode: _ScopeMode) -> None:
+    """A stand-in ``pymmcore_gui.epi._mode`` that reports ``mode``."""
+    module = type(sys)("pymmcore_gui.epi._mode")
+    module.current_mode = lambda: mode  # type: ignore[attr-defined]
+    module.ScopeMode = _ScopeMode  # type: ignore[attr-defined]
+    package = type(sys)("pymmcore_gui.epi")
+    package._mode = module  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pymmcore_gui.epi", package)
+    monkeypatch.setitem(sys.modules, "pymmcore_gui.epi._mode", module)
+
+
+def test_the_run_button_reports_the_epi_mode(
+    rig: Any,
+    window: QWidget,
+    made: list[GalvoCalibrationPanel],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_scope_mode(monkeypatch, _ScopeMode.EPI)
+    panel = _panel(rig, window, made, tmp_path)
+    assert panel.start_btn.isEnabled()  # the engine is still the light-sheet one
+    panel.start_btn.click()
+    assert not panel.running
+    assert EPI_MODE_MESSAGE in panel.problems.text()
+    assert panel.problems.text().startswith("Not started:")
+    assert rig.core.writes() == [] and rig.core.mda_calls == []
+    assert not (tmp_path / "runs").exists()
+    # in EPI mode the installed engine is the other one: the button is off and
+    # says why
+    rig.core.mda.set_engine(MagicMock())
+    panel.refresh()
+    assert not panel.start_btn.isEnabled()
+    assert panel.start_btn.toolTip() == EPI_MODE_MESSAGE
+    assert panel.start() is False
+    assert EPI_MODE_MESSAGE in panel.problems.text()
+    assert "engine" not in panel.problems.text()  # the cause, not the symptom
+
+
+def test_in_opm_mode_the_run_button_starts(
+    rig: Any,
+    window: QWidget,
+    made: list[GalvoCalibrationPanel],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _install_scope_mode(monkeypatch, _ScopeMode.OPM)
+    panel = _panel(rig, window, made, tmp_path)
+    panel.start_btn.click()
+    assert panel.running
+    assert panel.problems.text() == ""
+    panel.cancel_btn.click()
+    _wait_until(lambda: not panel.running)

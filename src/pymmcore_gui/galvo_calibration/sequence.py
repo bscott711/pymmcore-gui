@@ -55,7 +55,12 @@ if TYPE_CHECKING:
     from pymmcore_plus import CMMCorePlus
 
 __all__ = [
+    "DEFAULT_JOIN_TIMEOUT_S",
+    "FOREIGN_SENTENCE",
+    "FOREIGN_STEP",
     "HARD_MOVE_LIMIT_UM",
+    "RESTORE_MARGIN_S",
+    "WORST_CASE_STOP_S",
     "CalibrationPlan",
     "CalibrationRun",
     "CalibrationSequence",
@@ -82,6 +87,16 @@ STAGE_MISS_FRACTION = 0.10
 RESTORE_TOLERANCE_UM = 1.0
 #: Galvo position tolerance of the restore (deg), as in ``galvo_position``.
 GALVO_TOLERANCE_DEG = 0.01
+#: Default longest join of the MDA thread (s): once after a volume timed out and
+#: once more in the restore step that stops a volume.
+DEFAULT_JOIN_TIMEOUT_S = 30.0
+#: Allowance (s) for the rest of the restore after those joins (stage and galvo
+#: moves with their waits, laser preset, autoshutter).
+RESTORE_MARGIN_S = 30.0
+#: The longest a stop (cancel, restore) can take when a volume does not end when
+#: asked to: two joins and the restore margin. Whoever waits for the sequence to
+#: stop (the panel on close) must wait longer than this.
+WORST_CASE_STOP_S = 2 * DEFAULT_JOIN_TIMEOUT_S + RESTORE_MARGIN_S
 #: Step name and sentence of a restore that ran while someone else's acquisition
 #: was running.
 FOREIGN_STEP = "foreign_acquisition"
@@ -503,7 +518,7 @@ class CalibrationSequence:
         on_progress: Callable[[Progress], None] | None = None,
         volume_timeout_s: float | None = None,
         poll_s: float = 0.05,
-        join_timeout_s: float = 30.0,
+        join_timeout_s: float = DEFAULT_JOIN_TIMEOUT_S,
     ) -> None:
         self._mmc = mmc
         self.plan = plan
@@ -895,6 +910,7 @@ class CalibrationSequence:
             deg_per_plane=deg_per_plane,
             nominal_step_um=plan.nominal_step_um,
             camera=plan.camera,
+            galvo_record=result.galvo_record,
         )
         result.per_camera = outcome.per_camera
         result.camera = outcome.camera

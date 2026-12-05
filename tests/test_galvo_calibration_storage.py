@@ -18,8 +18,11 @@ import pytest
 
 from pymmcore_gui.galvo_calibration import storage
 from pymmcore_gui.galvo_calibration.__main__ import main
+from pymmcore_gui.galvo_calibration.acceptance import accept_blockers
 from pymmcore_gui.galvo_calibration.analysis import (
+    DESCENDING_SWEEP_NOTE,
     CalibrationFit,
+    Geometry,
     VolumeProjections,
     from_json_dict,
 )
@@ -36,10 +39,19 @@ X0, Y0 = 1000.0, -500.0
 
 
 @cache
-def _experiment() -> tuple[np.ndarray, tuple[VolumeProjections, ...]]:
+def _experiment(
+    tilt_deg: float = 0.0, row_sign: int = -1
+) -> tuple[np.ndarray, tuple[VolumeProjections, ...]]:
+    """The simulated rig; ``tilt_deg`` is the stage tilt along the scan axis."""
     rng = np.random.default_rng(3)
     field = make_bead_field(
-        40, n_planes=N_PLANES, rows=ROWS, cols=COLS, true_step_um=TRUE_STEP, rng=rng
+        40,
+        n_planes=N_PLANES,
+        rows=ROWS,
+        cols=COLS,
+        true_step_um=TRUE_STEP,
+        rng=rng,
+        row_sign=row_sign,
     )
     pos, projs = simulate_run(
         field,
@@ -50,6 +62,9 @@ def _experiment() -> tuple[np.ndarray, tuple[VolumeProjections, ...]]:
         true_step_um=TRUE_STEP,
         rng=rng,
         phi_deg=8.0,
+        tilt_deg=tilt_deg,
+        tilt_azimuth_deg=90.0,
+        row_sign=row_sign,
     )
     return pos, tuple(projs)
 
@@ -62,10 +77,12 @@ def _write_folder(
     restore: bool = True,
     result: bool = True,
     galvo: dict[str, Any] | None = None,
+    tilt_deg: float = 0.0,
+    row_sign: int = -1,
 ) -> Path:
     """A run folder with the first ``n_volumes`` of the synthetic experiment."""
     run_dir.mkdir(parents=True, exist_ok=True)
-    pos, projs = _experiment()
+    pos, projs = _experiment(tilt_deg, row_sign)
     volumes = []
     for i in range(n_volumes):
         name = storage.projection_file_name(i, "Camera 1/A")
@@ -312,6 +329,113 @@ def test_load_run_refuses_what_is_not_a_run(tmp_path: Path) -> None:
     res = storage.analyze_run_folder(tmp_path)
     assert res.status == "failed"
     assert "format version" in res.error
+
+
+def _blockers(res: storage.RunAnalysis) -> list[str]:
+    assert res.fit is not None
+    return accept_blockers(res.fit, run_status=res.run_status, missing=res.missing)
+
+
+def _galvo(
+    amplitude: float = AMPLITUDE_DEG, step: float | None = 0.5
+) -> dict[str, Any]:
+    """The engine's ``galvo_scan`` record (signed amplitude and requested step)."""
+    rec: dict[str, Any] = {"amplitude_deg": amplitude, "num_slices": N_PLANES}
+    if step is not None:
+        rec["nominal_step_um"] = step
+    return rec
+
+
+def test_an_ascending_sweep_uses_the_confirmed_default_and_notes_a_large_correction(
+    tmp_path: Path,
+) -> None:
+    # the real rig: rows against the sweep; the stage plane tilted 1 deg along it
+    run_dir = _write_folder(tmp_path / "run", galvo=_galvo(), tilt_deg=1.0, row_sign=-1)
+    res = storage.analyze_run_folder(run_dir)
+    assert res.fit is not None, res.error
+    assert (res.fit.geometry.row_sign, res.fit.geometry.row_sign_confirmed) == (
+        -1,
+        True,
+    )
+    assert res.fit.step_um == pytest.approx(TRUE_STEP, rel=0.002)
+    assert not res.fit.tilt_sign_matters
+    assert _blockers(res) == []
+    assert DESCENDING_SWEEP_NOTE not in res.warnings
+    assert any("level the sample" in w for w in res.warnings)  # informational
+
+
+@pytest.mark.parametrize(
+    "galvo",
+    [
+        _galvo(-AMPLITUDE_DEG, -0.5),
+        _galvo(-AMPLITUDE_DEG, None),
+        _galvo(AMPLITUDE_DEG, -0.5),
+    ],
+    ids=["both-negative", "amplitude-only", "step-only"],
+)
+def test_a_descending_sweep_is_analysed_with_the_unconfirmed_other_sign(
+    tmp_path: Path, galvo: dict[str, Any]
+) -> None:
+    # a descending sweep: rows run with it (+1 in the simulated rig)
+    run_dir = _write_folder(tmp_path / "run", galvo=galvo, tilt_deg=1.0, row_sign=1)
+    res = storage.analyze_run_folder(run_dir)
+    assert res.fit is not None, res.error
+    geom = res.fit.geometry
+    assert (geom.row_sign, geom.row_sign_confirmed) == (1, False)
+    assert res.warnings[0] == DESCENDING_SWEEP_NOTE
+    assert res.fit.tilt_sign_matters  # the tilt makes the unconfirmed sign matter
+    assert res.deg_per_plane == pytest.approx(AMPLITUDE_DEG / (N_PLANES - 1))
+    blockers = _blockers(res)
+    assert len(blockers) == 1
+    assert "not been confirmed" in blockers[0]
+
+
+def test_a_descending_sweep_without_a_tilt_is_noted_but_not_blocked(
+    tmp_path: Path,
+) -> None:
+    run_dir = _write_folder(tmp_path / "run", galvo=_galvo(-AMPLITUDE_DEG, -0.5))
+    res = storage.analyze_run_folder(run_dir)
+    assert res.fit is not None, res.error
+    assert res.warnings[0] == DESCENDING_SWEEP_NOTE
+    assert not res.fit.tilt_sign_matters
+    assert _blockers(res) == []
+
+
+def test_an_explicit_geometry_wins_over_the_sweep_of_the_record(
+    tmp_path: Path,
+) -> None:
+    run_dir = _write_folder(
+        tmp_path / "run", galvo=_galvo(-AMPLITUDE_DEG, -0.5), tilt_deg=1.0, row_sign=-1
+    )
+    res = storage.analyze_run_folder(run_dir, geometry=Geometry())
+    assert res.fit is not None, res.error
+    assert res.fit.geometry == Geometry()
+    assert DESCENDING_SWEEP_NOTE not in res.warnings
+    assert res.fit.step_um == pytest.approx(TRUE_STEP, rel=0.002)
+
+
+def test_analyze_projections_takes_the_sweep_from_the_record() -> None:
+    pos, projs = _experiment(1.0, 1)
+    readbacks = [(float(a), float(b)) for a, b in pos]
+    kwargs: dict[str, Any] = {"deg_per_plane": 0.005, "nominal_step_um": 0.5}
+    plain = storage.analyze_projections(readbacks, {"A": list(projs)}, **kwargs)
+    assert plain.fit is not None
+    assert plain.fit.geometry.row_sign == -1  # no record: the default
+    up = storage.analyze_projections(
+        readbacks, {"A": list(projs)}, galvo_record=_galvo(), **kwargs
+    )
+    assert up.fit is not None
+    assert up.fit.geometry.row_sign == -1
+    down = storage.analyze_projections(
+        readbacks, {"A": list(projs)}, galvo_record=_galvo(-0.4, -0.5), **kwargs
+    )
+    assert down.fit is not None
+    assert (down.fit.geometry.row_sign, down.fit.geometry.row_sign_confirmed) == (
+        1,
+        False,
+    )
+    assert down.fit.step_um == pytest.approx(TRUE_STEP, rel=0.002)  # the right sign
+    assert plain.fit.step_um != pytest.approx(TRUE_STEP, rel=0.01)  # the wrong one
 
 
 def test_complete_folder_reanalyses_to_the_true_step(tmp_path: Path) -> None:

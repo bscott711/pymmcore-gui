@@ -232,7 +232,8 @@ def _tilt_sign_fit() -> CalibrationFit:
         [(0, 0), (10, 0), (-10, 0), (0, 10), (0, -10), (20, 0), (0, 20), (0, 0)],
         dtype=float,
     )
-    g = Geometry()
+    # the data have rows against the sweep (the real sign); assume the other one
+    g = Geometry(row_sign=1, row_sign_confirmed=False)
     step = 0.455
     tilt = np.tan(np.radians(1.0))
     shifts = []

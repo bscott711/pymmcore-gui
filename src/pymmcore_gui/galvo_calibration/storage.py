@@ -23,6 +23,7 @@ says what is missing. Pure numpy and stdlib: no Qt, no pymmcore.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import math
@@ -35,6 +36,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pymmcore_gui.galvo_calibration.analysis import (
+    DESCENDING_SWEEP_NOTE,
     CalibrationError,
     CalibrationFit,
     Geometry,
@@ -42,7 +44,9 @@ from pymmcore_gui.galvo_calibration.analysis import (
     estimate_shift,
     find_beads,
     fit_calibration,
+    geometry_for_sweep,
     strict_json,
+    sweep_is_descending,
     to_json_dict,
 )
 
@@ -313,6 +317,15 @@ class AnalysisOutcome:
     nominal_step_um: float = float("nan")
 
 
+def _finite_or_none(value: Any) -> float | None:
+    """``float(value)`` if it is a finite number, else None."""
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
 def analyze_projections(
     readbacks_um: Sequence[tuple[float, float]],
     projections: Mapping[str, Sequence[VolumeProjections | None]],
@@ -321,6 +334,7 @@ def analyze_projections(
     nominal_step_um: float,
     camera: str | None = None,
     geometry: Geometry | None = None,
+    galvo_record: Mapping[str, Any] | None = None,
 ) -> AnalysisOutcome:
     """Fit every camera and choose one.
 
@@ -335,8 +349,21 @@ def analyze_projections(
     projection holds the most beads among those whose fit succeeded is chosen.
     A :class:`~.analysis.CalibrationError` of one camera is recorded, not fatal,
     if another camera succeeds. Never raises for bad data.
+
+    Without an explicit ``geometry`` the geometry follows the sweep direction of
+    ``galvo_record`` (:func:`~.analysis.geometry_for_sweep`, from its signed
+    ``nominal_step_um`` and ``amplitude_deg``); a descending sweep is analysed
+    with an unconfirmed row sign and every fit then carries
+    :data:`~.analysis.DESCENDING_SWEEP_NOTE` as its first warning.
     """
-    geom = geometry or Geometry()
+    descending = False
+    if geometry is None and galvo_record:
+        step = _finite_or_none(galvo_record.get("nominal_step_um"))
+        amplitude = _finite_or_none(galvo_record.get("amplitude_deg"))
+        descending = sweep_is_descending(signed_step_um=step, amplitude_deg=amplitude)
+        geom = geometry_for_sweep(signed_step_um=step, amplitude_deg=amplitude)
+    else:
+        geom = geometry or Geometry()
     out = AnalysisOutcome(
         deg_per_plane=float(deg_per_plane), nominal_step_um=float(nominal_step_um)
     )
@@ -353,6 +380,10 @@ def analyze_projections(
                 nominal_step_um=nominal_step_um,
                 geometry=geom,
             )
+            if descending:
+                fit = dataclasses.replace(
+                    fit, warnings=(DESCENDING_SWEEP_NOTE, *fit.warnings)
+                )
             out.per_camera[cam] = fit
             ref = vols[0]
             assert ref is not None
@@ -633,6 +664,7 @@ def analyze_run_folder(
         nominal_step_um=out.nominal_step_um,
         camera=camera,
         geometry=geometry,
+        galvo_record=stored.galvo_record,
     )
     out.per_camera = outcome.per_camera
     out.camera = outcome.camera

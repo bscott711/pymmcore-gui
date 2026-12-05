@@ -27,7 +27,7 @@ makes every later acquisition use it.
    pixel size. The panel shows both side by side with their difference in percent. The two rulers agree whenever the
    stage scale is right **or wrong by the same fraction on both stage axes**; see Limits for what they cannot see.
 6. The fit assumes a few fixed numbers (see Limits: saturation level, camera pixel, sheet angle) and a sign for the tilt
-   of the stage plane (see **The tilt sign** below).
+   of the stage plane, which is established for the default ascending sweep (see **The tilt sign** below).
 
 ## How to run it
 
@@ -52,15 +52,19 @@ The exact procedure on the rig is kept with the run notes. The generic steps:
    switches the lasers off under that acquisition. The restore report then has a failed step `foreign_acquisition` and
    the run says CHECK THE RIG; discard that acquisition.
 6. The panel puts the stage, galvo, lasers, laser preset and autoshutter back at the end of every run, cancelled or
-   failed too, and reports each step. If a step failed, the result starts with "CHECK THE RIG" and says which: look at
-   the rig before doing anything else.
-7. Read the result (below). **Accept...** opens a confirmation that shows the slope in use and the new one. It is only
-   enabled when a run completed with a fit (or a loaded folder has one) and no acquisition runs. Its default button is
+   failed too, and reports each step. If a step failed, the result starts with "CHECK THE RIG" and says which, in plain
+   words (a stage that did not come back, a volume that did not stop, another acquisition that ran under the restore):
+   look at the rig before doing anything else. Closing the panel or the main window during a run cancels it and waits
+   for the restore, up to a bit more than the longest the restore can take.
+7. Read the result (below). **Accept...** is only enabled when a run completed with a fit (or a loaded folder has one),
+   nothing forbids accepting it, and no acquisition runs. A result that cannot be accepted says why in the result area
+   under "Accept is not possible" (not only in a tooltip): when it depends on an unconfirmed tilt sign (see **The tilt
+   sign**: only a descending sweep gives one), when its slope is not a finite, plausible number, when the run did not
+   complete, or when the run folder lacks something its plan needs. The confirmation shows the slope in use, the new
+   slope with its uncertainty, the time of the measurement, the sample and the run folder. Its default button is
    Cancel. On confirm, the new slope is written to the settings, every galvo control in the window is refreshed, and
-   the status line at the top changes. Nothing is ever accepted automatically. A result is **refused**, with the reasons
-   in plain words, when it depends on the unconfirmed tilt sign (see **The tilt sign**), when its slope is not a finite,
-   plausible number, when the run did not complete, or when the run folder lacks something its plan needs. The time
-   stored as the measurement time is the time of the last volume used, not the time of the click.
+   the status line at the top changes. Nothing is ever accepted automatically. The time stored as the measurement time
+   is the time of the last volume used, not the time of the click.
 
 What Accept does: every acquisition started afterwards uses the new slope to turn the requested step into galvo angle,
 so requested steps become real steps. Data taken before keep the slope recorded with them (see the per-acquisition
@@ -70,9 +74,10 @@ nominal slope stays in use.
 Other buttons: **Load run folder...** re-analyses a folder from disk and shows it like a fresh run (it can be accepted
 too, when nothing in the folder is missing). **Revert to nominal...** (confirmation) puts the nominal 100 um per degree
 back. **Restore accepted value from folder...** puts back the value an earlier Accept wrote to that folder's
-`accepted.json`, after checking the file: it must be a calibration made by this tool (same method, a format this version
-reads, a plausible slope, a real measurement date that is not in the future); a hand-typed or damaged file is refused
-with the list of problems.
+`accepted.json`. Before anything is changed it shows what the file holds (slope and uncertainty, measurement date,
+sample, method, accepted date, run folder) next to the value now in use, and asks. The file must be a calibration made by
+this tool (same method, a format this version reads, a plausible slope, a real measurement date that is not in the
+future); a hand-typed or damaged file is shown with the list of problems and nothing is offered.
 
 The status line at the top always shows the slope in use, for example `Slice slope in use: 91.234 +/- 0.050 um/deg,
 measured 2026-12-10, <method>`, or `100.000 um/deg (nominal, never measured)`. If a stored value was refused, the line
@@ -100,33 +105,47 @@ says so.
 - **Warnings**, one per line. They name what to look at: few beads, scatter above the bead error (chi2), residual above
   0.3, a pixel size more than 3 % off 0.136 um, axes not 90 degrees apart, a return to the start that disagrees, an
   ambiguous bead match, a stage tilt above 2 degrees (informational, the correction is applied), an uncertainty above
-  1 % of the step, and the tilt sign warning (below). A warning does not block Accept, except the tilt sign warning; the
-  others are listed again in the confirmation.
+  1 % of the step, a tilt correction above 0.5 % (informational: level the sample), and the tilt sign warning (below). A
+  warning does not block Accept, except the tilt sign warning; the others are listed again in the confirmation.
 - **Status**: completed, cancelled or failed (with the error). Only a completed run, or a loaded folder with a fit, can be
   accepted.
+- Both **candidate slopes** when the result depends on the tilt sign, and every warning of the fit.
 - The **restore report** and the **run folder** path (the text can be selected and copied).
 
 ## The tilt sign
 
 If the stage plane is tilted against the image plane, a stage move also moves the beads along the camera **rows**. The
 fit removes that leak into the plane shift with a correction whose sign depends on a rig fact: whether the camera rows run
-the same way as the galvo sweep (`row_sign = +1`, the assumed default) or the opposite way (`-1`). Nobody has confirmed
-the sign on this microscope (`row_sign_confirmed` is false). With a tilted stage the wrong sign **doubles the error**: in
-simulation, 1 degree of tilt along the scan makes the two signs differ by about 2 % in the slope.
+the same way as the galvo sweep (`row_sign = +1`) or the opposite way (`-1`).
 
-So the fit also derives the result with the opposite sign and without the correction (`step_um_opposite_row_sign`,
-`step_um_no_tilt_correction` in `result.json`). When the sign is unconfirmed and the two signs differ by more than
-`max(3 x the uncertainty, 0.5 %)`, the result carries a warning: the stage plane is tilted along the scan axis, the
-result depends on a sign that has not been confirmed on this microscope, the two candidates are X and Y um/deg. **Accept
-is refused while that warning stands.** What to do:
+**The sign in use is -1**: a fixed object appears at a larger row in later planes (camera rows and the sweep run opposite
+ways). It was established in two ways. The production deskew passes the planes in acquisition order with the rows
+unflipped and shifts later planes toward smaller x for every channel (`reverse = true`), and the deskewed output is
+unsheared; a wrong sign would shear a 61-plane cell by about 220 pixels, which nobody could miss. A check on raw volumes
+agrees: the covariance of plane and row positions of the puncta of 3 cells, both channels, has the sign of `-1` in
+77 to 94 % of the volumes, with plane-reversed and synthetic controls of both signs. The default `Geometry()` therefore
+has `row_sign = -1` and `row_sign_confirmed = True`, and a result measured with it is not flagged. The simulated rig of
+the tests has the same sign.
 
-- **Level the sample** so the row drift (the stage tilt line) is small, then measure again: the two candidates come
-  together and the warning goes away without any confirmation; or
-- **confirm the sign** on the rig (the deskew direction of real data, or one deliberately tilted run) and set it once in
-  the analysis geometry (`Geometry(row_sign=..., row_sign_confirmed=True)`); a result with the confirmed sign is not
-  flagged.
+**When it does not apply**: the sign was established for the default **ascending** sweep. A run whose `galvo_scan`
+record shows a **descending** sweep (a negative `amplitude_deg` or a negative `nominal_step_um`) has the other sign, and so
+would a camera mounted mirrored against the ones that were examined. For a descending sweep the analysis uses
+`row_sign = +1`, **unconfirmed**, and the result says so in its first warning. The calibration itself always sweeps
+ascending; this applies to a run folder from another source, re-analysed with the tool. A mirrored camera cannot be
+detected from the record.
 
-A result with no tilt, or one measured with a confirmed sign, never carries the warning.
+**What the tool does then**: it derives the result with the opposite sign and without the correction too
+(`step_um_opposite_row_sign`, `step_um_no_tilt_correction` in `result.json`). When the sign is unconfirmed and the two
+signs differ by more than `max(3 x the uncertainty, 0.5 %)`, the result carries a warning: the stage plane is tilted along
+the scan axis, the result depends on a sign that has not been confirmed on this microscope, the two candidates are X and
+Y um/deg (both are shown in the panel). **Accept is refused while that warning stands.** What to do: level the sample so
+the row drift (the stage tilt line) is small and measure again, or analyse with a geometry whose sign is known
+(`Geometry(row_sign=..., row_sign_confirmed=True)` passed to `analyze_run_folder`).
+
+**A level sample makes the sign irrelevant.** With a confirmed sign the correction still changes the step when the stage
+is tilted; when it changes it by more than 0.5 %, the result carries one informational warning giving the stage tilt, the
+size of the correction and the advice to level the sample to make the result independent of it. That warning does not
+block Accept. With 1 degree of tilt along the scan the wrong sign would be about 2 % off in the slope.
 
 ## The run folder
 
@@ -206,7 +225,8 @@ version's next settings write and the nominal slope is back in use. The calibrat
   axis separately (a calibrated scale or a known travel).
 - Fixed assumptions in the analysis, not read from the rig: the saturation level 4095 (a 12-bit camera; beads whose raw
   peak reaches it are dropped, so a 16-bit mode drops the brightest beads wrongly), the camera pixel 0.136 um in the
-  sample (binning trips the pixel warning), the sheet angle 60 degrees, and the tilt sign (see **The tilt sign**).
+  sample (binning trips the pixel warning), the sheet angle 60 degrees, and the tilt sign -1 (see **The tilt sign**:
+  valid for an ascending sweep).
 - The calibration owns the rig while it runs: another acquisition started in between is disturbed by the restore (see
   step 5 of How to run it).
 - Slice positions use the N-1 convention: `num_slices` slices span `num_slices - 1` steps, so the scan length is

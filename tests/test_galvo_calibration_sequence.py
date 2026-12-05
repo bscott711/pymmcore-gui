@@ -24,7 +24,11 @@ import pytest
 import useq
 
 from pymmcore_gui.galvo_calibration import storage
-from pymmcore_gui.galvo_calibration.analysis import CalibrationFit, VolumeProjections
+from pymmcore_gui.galvo_calibration.analysis import (
+    DESCENDING_SWEEP_NOTE,
+    CalibrationFit,
+    VolumeProjections,
+)
 from pymmcore_gui.galvo_calibration.sequence import (
     HARD_MOVE_LIMIT_UM,
     CalibrationPlan,
@@ -306,6 +310,61 @@ def test_end_to_end_recovers_the_true_step(rig: Any, tmp_path: Path) -> None:
     assert again.fit is not None
     assert again.fit.step_um == pytest.approx(fit.step_um, rel=1e-9)
     assert again.missing == []
+
+
+def _spy_on_the_analysis(
+    monkeypatch: pytest.MonkeyPatch, flip: bool
+) -> list[dict[str, Any]]:
+    """Record the galvo record the sequence hands to the analysis; optionally
+    hand on a descending copy of it."""
+    seen: list[dict[str, Any]] = []
+    real = storage.analyze_projections
+
+    def spy(*args: Any, **kwargs: Any) -> Any:
+        record = dict(kwargs["galvo_record"])
+        seen.append(record)
+        if flip:
+            record["amplitude_deg"] = -record["amplitude_deg"]
+            record["nominal_step_um"] = -record["nominal_step_um"]
+            kwargs["galvo_record"] = record
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(storage, "analyze_projections", spy)
+    return seen
+
+
+def test_the_sequences_own_analysis_gets_the_engines_galvo_record(
+    rig: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen = _spy_on_the_analysis(monkeypatch, flip=False)
+    result = _run(rig, _plan(tmp_path))
+    assert result.status == "completed", result.error
+    assert seen == [result.galvo_record]
+    assert result.galvo_record["amplitude_deg"] > 0
+    assert result.galvo_record["nominal_step_um"] == pytest.approx(NOMINAL_STEP)
+    assert result.fit is not None
+    assert (result.fit.geometry.row_sign, result.fit.geometry.row_sign_confirmed) == (
+        -1,
+        True,
+    )
+    assert DESCENDING_SWEEP_NOTE not in result.warnings
+
+
+def test_a_descending_sweep_record_reaches_the_result_as_an_unconfirmed_sign(
+    rig: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _spy_on_the_analysis(monkeypatch, flip=True)
+    result = _run(rig, _plan(tmp_path))
+    assert result.status == "completed", result.error
+    assert result.fit is not None
+    assert (result.fit.geometry.row_sign, result.fit.geometry.row_sign_confirmed) == (
+        1,
+        False,
+    )
+    assert result.warnings[0] == DESCENDING_SWEEP_NOTE
+    assert result.fit.deg_per_plane == pytest.approx(0.4 / (N_PLANES - 1))
+    saved = json.loads((result.run_dir / "result.json").read_text())  # type: ignore[union-attr]
+    assert saved["fit"]["geometry"]["row_sign_confirmed"] is False
 
 
 @pytest.mark.parametrize(("true_step", "consistent"), [(0.5, True), (0.455, False)])

@@ -16,7 +16,9 @@ import numpy as np
 import pytest
 
 from pymmcore_gui.galvo_calibration import analysis, synthetic
+from pymmcore_gui.galvo_calibration.acceptance import accept_blockers
 from pymmcore_gui.galvo_calibration.analysis import (
+    TILT_NOTE_REL,
     CalibrationError,
     CalibrationFit,
     Geometry,
@@ -28,6 +30,7 @@ from pymmcore_gui.galvo_calibration.analysis import (
     find_beads,
     fit_calibration,
     from_json_dict,
+    geometry_for_sweep,
     reduce_volume,
     strict_json,
     to_json_dict,
@@ -73,7 +76,7 @@ def _experiment(
     scale: float = 1.0,
     n_beads: int = 40,
     seed: int = 1,
-    row_sign: int = 1,
+    row_sign: int = -1,
     tilt_azimuth: float = 30.0,
 ) -> tuple[NDArray[np.float64], tuple[ShiftEstimate, ...]]:
     """Render, reduce and measure one experiment (cached: the data are read-only)."""
@@ -131,7 +134,7 @@ def _model_shifts(
     mirror: bool = False,
     tilt: float = 0.0,
     offsets: dict[int, tuple[float, float, float]] | None = None,
-    row_sign: int = 1,
+    row_sign: int = -1,
 ) -> list[ShiftEstimate]:
     """Exact bead shifts from the geometry (no rendering), for algebra tests."""
     pos = np.asarray(positions, dtype=float)
@@ -252,7 +255,7 @@ def _rel(step: float) -> float:
 def test_tilt_sign_wrong_assumption_is_flagged_and_both_candidates_reported() -> None:
     # rows run against the sweep, the stage plane is tilted 1 deg along the scan
     exp = _experiment(row_sign=-1, tilt=1.0, tilt_azimuth=90.0, phi=0.0)
-    wrong = _fit(exp, geometry=Geometry(row_sign=1))
+    wrong = _fit(exp, geometry=Geometry(row_sign=1, row_sign_confirmed=False))
     assert abs(_rel(wrong.step_um)) == pytest.approx(0.02, abs=0.006)  # about 2 %
     assert wrong.tilt_sign_matters
     assert wrong.tilt_sign_effect_rel == pytest.approx(0.02, abs=0.006)
@@ -276,11 +279,11 @@ def test_tilt_sign_right_assumption_is_right_but_still_flagged_until_confirmed()
     None
 ):
     exp = _experiment(row_sign=-1, tilt=1.0, tilt_azimuth=90.0, phi=0.0)
-    right = _fit(exp, geometry=Geometry(row_sign=-1))
+    right = _fit(exp, geometry=Geometry(row_sign=-1, row_sign_confirmed=False))
     assert abs(_rel(right.step_um)) < 0.002
     assert right.tilt_sign_matters  # nobody has said the sign is the right one
     assert abs(_rel(right.step_um_opposite_row_sign)) == pytest.approx(0.02, abs=0.006)
-    confirmed = _fit(exp, geometry=Geometry(row_sign=-1, row_sign_confirmed=True))
+    confirmed = _fit(exp)  # the default geometry is the confirmed sign
     assert abs(_rel(confirmed.step_um)) < 0.002
     assert not confirmed.tilt_sign_matters
     assert not any("confirmed" in w for w in confirmed.warnings)
@@ -290,7 +293,7 @@ def test_tilt_sign_right_assumption_is_right_but_still_flagged_until_confirmed()
 @pytest.mark.parametrize("row_sign", [1, -1])
 def test_tilt_sign_does_not_matter_without_a_tilt(row_sign: int) -> None:
     exp = _experiment(row_sign=-1, tilt=0.0, tilt_azimuth=90.0, phi=0.0)
-    fit = _fit(exp, geometry=Geometry(row_sign=row_sign))
+    fit = _fit(exp, geometry=Geometry(row_sign=row_sign, row_sign_confirmed=False))
     assert not fit.tilt_sign_matters
     assert fit.tilt_sign_effect_rel < 0.005
     assert abs(_rel(fit.step_um)) < 0.002
@@ -300,20 +303,100 @@ def test_tilt_sign_does_not_matter_without_a_tilt(row_sign: int) -> None:
 def test_tilt_sign_flag_threshold_follows_the_uncertainty() -> None:
     # a tilt so small that the two signs differ by less than half a percent
     pos = np.asarray(POSITIONS, dtype=float)
+    unconfirmed = Geometry(row_sign_confirmed=False)
     shifts = _model_shifts(pos, TRUTH, tilt=0.2, row_sign=-1)
-    fit = fit_calibration(pos, shifts, deg_per_plane=DEG_PER_PLANE, nominal_step_um=0.5)
+    fit = fit_calibration(
+        pos,
+        shifts,
+        deg_per_plane=DEG_PER_PLANE,
+        nominal_step_um=0.5,
+        geometry=unconfirmed,
+    )
     assert fit.tilt_sign_effect_rel < 0.005
     assert not fit.tilt_sign_matters
     big = _model_shifts(pos, TRUTH, tilt=1.0, row_sign=-1)
     assert fit_calibration(
-        pos, big, deg_per_plane=DEG_PER_PLANE, nominal_step_um=0.5
+        pos,
+        big,
+        deg_per_plane=DEG_PER_PLANE,
+        nominal_step_um=0.5,
+        geometry=unconfirmed,
     ).tilt_sign_matters
 
 
+def test_default_geometry_on_the_default_simulated_rig_recovers_the_truth() -> None:
+    """The simulated rig matches the real one (rows against the sweep): the
+    defaults of the analysis are right at a 1 deg stage tilt, and Accept is open."""
+    exp = _experiment(tilt=1.0, tilt_azimuth=90.0, phi=0.0)  # all defaults otherwise
+    fit = _fit(exp)
+    assert fit.geometry == Geometry()
+    assert abs(_rel(fit.step_um)) < 0.002
+    assert not fit.tilt_sign_matters
+    assert accept_blockers(fit) == []
+    # the wrong sign would be about 2 % off: this is what the default protects from
+    wrong = _fit(exp, geometry=Geometry(row_sign=1))
+    assert abs(_rel(wrong.step_um)) == pytest.approx(0.02, abs=0.006)
+
+
+def test_a_large_tilt_correction_adds_one_informational_warning() -> None:
+    fit = _fit(_experiment(tilt=1.0, tilt_azimuth=90.0, phi=0.0))
+    corr = abs(fit.step_um - fit.step_um_no_tilt_correction) / fit.step_um
+    assert corr > TILT_NOTE_REL
+    notes = [w for w in fit.warnings if "level the sample" in w]
+    assert len(notes) == 1
+    assert f"{fit.stage_tilt_deg:.2f} deg" in notes[0]
+    assert f"{100 * corr:.2f} %" in notes[0]
+    assert "independent of this correction" in notes[0]
+    assert accept_blockers(fit) == []  # it never blocks Accept
+    # a level stage: no note
+    level = _fit(_experiment(tilt=0.0, tilt_azimuth=90.0, phi=0.0))
+    assert not any("level the sample" in w for w in level.warnings)
+    # an unconfirmed sign gets the blocking sentence instead of the note
+    unconfirmed = _fit(
+        _experiment(tilt=1.0, tilt_azimuth=90.0, phi=0.0),
+        geometry=Geometry(row_sign_confirmed=False),
+    )
+    assert not any("level the sample to make" in w for w in unconfirmed.warnings)
+    assert unconfirmed.tilt_sign_matters
+
+
+@pytest.mark.parametrize(
+    ("step", "amplitude"),
+    [(0.5, 0.4), (None, None), (None, 0.4), (0.5, None), (0.0, 0.0), (math.nan, 1.0)],
+)
+def test_geometry_for_an_ascending_or_unknown_sweep_is_the_default(
+    step: float | None, amplitude: float | None
+) -> None:
+    geom = geometry_for_sweep(signed_step_um=step, amplitude_deg=amplitude)
+    assert geom == Geometry()
+    assert (geom.row_sign, geom.row_sign_confirmed) == (-1, True)
+
+
+@pytest.mark.parametrize(
+    ("step", "amplitude"),
+    [(-0.5, -0.4), (-0.5, None), (None, -0.4), (0.5, -0.4), (-0.5, 0.4)],
+)
+def test_geometry_for_a_descending_sweep_is_the_unconfirmed_other_sign(
+    step: float | None, amplitude: float | None
+) -> None:
+    geom = geometry_for_sweep(signed_step_um=step, amplitude_deg=amplitude)
+    assert (geom.row_sign, geom.row_sign_confirmed) == (1, False)
+    assert (geom.pixel_um, geom.theta_deg) == (Geometry().pixel_um, 60.0)
+
+
+def test_geometry_for_sweep_keeps_the_pixel_and_angle_of_the_base() -> None:
+    base = Geometry(pixel_um=0.2, theta_deg=45.0)
+    assert geometry_for_sweep(signed_step_um=0.5, amplitude_deg=0.4, base=base) is base
+    got = geometry_for_sweep(signed_step_um=-0.5, amplitude_deg=-0.4, base=base)
+    assert got == Geometry(
+        pixel_um=0.2, theta_deg=45.0, row_sign=1, row_sign_confirmed=False
+    )
+
+
 def test_geometry_row_sign_is_plus_or_minus_one() -> None:
-    assert Geometry().row_sign == 1
-    assert not Geometry().row_sign_confirmed
-    assert Geometry(row_sign=-1).row_sign == -1
+    assert Geometry().row_sign == -1  # decision D05: the production direction
+    assert Geometry().row_sign_confirmed
+    assert Geometry(row_sign=1).row_sign == 1
     for bad in (0, 2, -2):
         with pytest.raises(ValueError, match="row_sign"):
             Geometry(row_sign=bad)
@@ -325,7 +408,9 @@ def test_single_axis_fallback_uses_the_row_sign() -> None:
         10.0, shifts[0], nominal_step_um=0.5, geometry=Geometry(row_sign=-1)
     )
     assert right.step_um == pytest.approx(TRUTH, rel=0.01)
-    wrong = estimate_step_single_axis(10.0, shifts[0], nominal_step_um=0.5)
+    wrong = estimate_step_single_axis(
+        10.0, shifts[0], nominal_step_um=0.5, geometry=Geometry(row_sign=1)
+    )
     assert abs(_rel(wrong.step_um)) > 0.03
 
 
@@ -602,7 +687,8 @@ def test_rendered_bead_lands_where_the_geometry_says() -> None:
     rng = np.random.default_rng(0)
     # bead at plane 40, row 20, column 30
     z = 20 * 0.136 * GEOM.sin_theta
-    y = 40 * 0.455 + 20 * 0.136 * GEOM.cos_theta
+    # the simulated rig has row_sign -1: y = -u p cos(theta) + k step
+    y = 40 * 0.455 - 20 * 0.136 * GEOM.cos_theta
     field = synthetic.BeadField(
         xyz_um=np.array([[30 * 0.136, y, z]]), amplitude=np.array([500.0])
     )
