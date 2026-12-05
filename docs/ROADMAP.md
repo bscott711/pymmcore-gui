@@ -24,7 +24,7 @@ changes.
 | 3 | Shutdown order and worker death reporting | M | safe | none | in progress (ACQ-08, CAM-07: PR #74) |
 | 4 | Stream sender liveness | M | safe | none | in progress (STR-01, STR-07: PR #73) |
 | 5 | Settings cannot be lost or crash startup | S | safe | Part A PR #69 (merged 2026-12-04) | done except SET-12 (PR #77) |
-| 6 | The dataset describes itself | M | safe | Part A PR #69 (merged 2026-12-04) | open |
+| 6 | The dataset describes itself | M | safe | Part A PR #69 (merged 2026-12-04) | partly done (PR #78) |
 | 7 | Save failures are loud and bounded | S | safe | Part A PR #69 (merged 2026-12-04) | open |
 | 8 | Run-ending errors stay visible | M | safe | none | open |
 | 9 | Silent sequence mishandling is announced | M | safe (warnings and failure-path checks) | Part A PR #69 (merged 2026-12-04) | open |
@@ -154,6 +154,19 @@ changes.
 - Depends on: Part A PR #69 (merged 2026-12-04); reuse the sidecar writer it added, `AsyncWriter._write_galvo_sidecar`
   in `_async_writer.py` (writes `.galvo_scan.json` once from `sequenceStarted`, the same hook). Files:
   `asi_z_stack/engine.py`, `_async_writer.py`, `tests/test_asi_zstack_engine.py`, `tests/test_async_writer.py`.
+- Done: PR #78 (2026-12-05), the start file only: `<store>/.acquisition.json` (`schema` 1) written once at
+  `sequenceStarted` through `AsyncWriter._write_acquisition_sidecar` (`.part` then `os.replace`, never overwritten, never
+  raises). The engines build their half (`build_engine_record`, `_attach_acquisition_record`) and the writer adds time
+  anchors, summary, sequence and a spectral store's rect. It holds the per-channel slice timing as planned at setup
+  (Legacy: the values actually sent and the exposure the hardware got; All Rows: a prediction, not a log), the readout and
+  its source, held-on and pulsed wavelengths with the light per plane (REC-02, TIM-06, TIM-07), software versions with the
+  opym pin and checkout commit, cfg path, sha256 and mtime, `HardwareConstants`, the settings sections, the pixel size and
+  its source (REC-11, REC-12), cached `FilterFreq*` values (TIM-11, a cached value, not a device read), time anchors
+  (REC-08) and spectral rects (REC-07). Tests: `tests/test_acquisition_record.py` (not run on the rig).
+- Open: `<store>/.acquisition_end.json` (finish reason, frame tallies, writer errors: REC-03), per-volume records with
+  the trigger epoch and card properties read at run time (REC-10, the cameras' armed timing), and writing defaults to the
+  settings file (REC-12, SET-07). The start file holds no per-volume log and no device read, so `FilterFreqX/Y` are only
+  as fresh as the summary's cache.
 
 ## 7. Save failures are loud and bounded
 
