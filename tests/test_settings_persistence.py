@@ -617,7 +617,7 @@ def test_a_file_that_cannot_be_moved_aside_is_not_replaced(
         raise PermissionError(13, "locked")
 
     with monkeypatch.context() as m:
-        m.setattr(_settings.os, "rename", refuse)
+        m.setattr(os, "rename", refuse)
         s.flush(timeout=10)
     assert len(reported) == 1  # the save failed and said so
     assert settings_file.read_text(encoding="utf-8") == valid
@@ -640,7 +640,7 @@ def test_a_save_does_not_depend_on_resolving_the_path(
     def refuse(path: object) -> str:
         raise OSError(448, "untrusted mount point")
 
-    monkeypatch.setattr(_settings.os.path, "realpath", refuse)
+    monkeypatch.setattr(os.path, "realpath", refuse)
     reported: list[BaseException] = []
     monkeypatch.setattr(_settings, "_report_save_failure", reported.append)
     state = _state(2, 2)
