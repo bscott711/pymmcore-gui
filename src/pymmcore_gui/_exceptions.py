@@ -88,12 +88,25 @@ def record_exception(
 ) -> LoggedException:
     """Format an exception and add it to :data:`EXCEPTION_LOG`.
 
-    Only text is kept, so the traceback's frames and their locals can be freed.
+    Only text is kept, so the traceback's frames and their locals can be freed. It
+    never raises: an exception whose ``str()`` or traceback cannot be formatted is
+    still logged, with a fallback text.
     """
+    try:
+        message = str(exc_value)
+    except Exception:
+        try:
+            message = repr(exc_value)
+        except Exception:
+            message = "<unprintable exception>"
+    try:
+        details = format_exception_text(exc_type, exc_value, exc_traceback)
+    except Exception:
+        details = f"{exc_type.__name__}: {message}\n\n(could not format traceback)\n"
     record = LoggedException(
         type_name=exc_type.__name__,
-        message=str(exc_value),
-        details=format_exception_text(exc_type, exc_value, exc_traceback),
+        message=message,
+        details=details,
         key=id(exc_value),
     )
     EXCEPTION_LOG.append(record)
@@ -212,7 +225,13 @@ def _threading_hook(args: threading.ExceptHookArgs) -> None:
     exc = args.exc_value
     if exc is None or isinstance(exc, SystemExit):
         return
-    if is_mda_thread(args.thread):
+    try:
+        sticky = is_mda_thread(args.thread)
+    except Exception:
+        # Never lose the thread's own exception to a failure of the classification.
+        logger.exception("could not tell whether the dying thread ran the MDA")
+        sticky = False
+    if sticky:
         # The acquisition thread died: say so in a notice that stays on screen.
         report_background_exception(
             exc, context="Acquisition ended with an error", sticky=True

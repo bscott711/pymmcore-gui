@@ -231,7 +231,15 @@ class ExceptionLog(QWidget):
         Lets a caller (a notification's action) keep the id instead of the live
         exception, whose traceback would then stay in memory.
         """
-        if (record := find_logged(key)) is None:
+        self.show_record(find_logged(key))
+
+    def show_record(self, record: LoggedException | None) -> None:
+        """Show a log entry's text; ``None`` (an unrecorded exception) shows nothing.
+
+        Lets a caller (a notification's action) keep the entry, which is only text,
+        instead of the live exception, whose traceback would then stay in memory.
+        """
+        if record is None:
             return
 
         details = record.details

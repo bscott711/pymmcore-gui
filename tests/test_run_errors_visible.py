@@ -9,13 +9,14 @@ import gc
 import importlib.metadata
 import logging
 import threading
+import time
 import weakref
 from typing import TYPE_CHECKING, Any
 
 import pytest
 from pymmcore_plus import CMMCorePlus
 from pymmcore_plus.mda import FinishReason
-from useq import MDASequence
+from useq import MDAEvent, MDASequence
 
 from pymmcore_gui import _app, _exceptions, _main_window
 from pymmcore_gui._exceptions import (
@@ -205,6 +206,152 @@ def test_label_keeps_the_latest_run(
     qtbot.waitUntil(lambda: "CANCELED" in win._last_run_label.text(), timeout=2000)
 
 
+def test_errored_run_whose_thread_is_still_flushing_gets_one_notice(
+    win: _main_window.MicroManagerGUI,
+    core: CMMCorePlus,
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The run thread re-raises only after its writers have flushed (can be slow)."""
+    monkeypatch.setattr(threading, "excepthook", _exceptions._threading_hook)
+    release = threading.Event()
+
+    def _flush_then_raise() -> None:
+        release.wait(timeout=5)
+        raise RuntimeError("late failure")
+
+    thread = threading.Thread(target=_flush_then_raise)
+    setattr(core, _LAST_MDA_THREAD_ATTR, thread)
+    thread.start()
+    try:
+        _finish_run(core, FinishReason.ERRORED)
+        qtbot.wait(_DELAY_MS * 6)  # several graces pass while the thread flushes
+        assert win.nm.notifications() == (), "the fallback fired before the exception"
+    finally:
+        release.set()
+        thread.join(timeout=5)
+    qtbot.waitUntil(lambda: bool(win.nm.notifications()), timeout=2000)
+    qtbot.wait(_DELAY_MS * 4)
+
+    (note,) = win.nm.notifications()
+    assert note.sticky is True
+    assert "late failure" in note.message
+
+
+class _Engine:
+    """An engine that fails in ``exec_event`` (or does not)."""
+
+    def __init__(self, fail: bool) -> None:
+        self.fail = fail
+
+    def setup_sequence(self, sequence: MDASequence) -> None:
+        return None
+
+    def setup_event(self, event: MDAEvent) -> None:
+        pass
+
+    def exec_event(self, event: MDAEvent) -> Any:
+        if self.fail:
+            raise RuntimeError("exec kaput")
+        return ()
+
+    def event_iterator(self, events: Any) -> Any:
+        return iter(events)
+
+    def teardown_event(self, event: MDAEvent) -> None:
+        pass
+
+    def teardown_sequence(self, sequence: MDASequence) -> None:
+        pass
+
+
+class _SlowWriter:
+    """An output handler whose end-of-run flush outlasts the notice delay."""
+
+    def frameReady(self, *args: Any) -> None:
+        pass
+
+    def sequenceFinished(self, *args: Any) -> None:
+        time.sleep(_DELAY_MS * 20 / 1000)
+
+
+def _run_real(
+    win: _main_window.MicroManagerGUI, core: CMMCorePlus, qtbot: QtBot, **kwargs: Any
+) -> None:
+    thread = core.run_mda(MDASequence(time_plan={"interval": 0, "loops": 2}), **kwargs)
+    # keep the GUI event loop running while the run lives, as in the app
+    qtbot.waitUntil(lambda: not thread.is_alive(), timeout=10000)
+    thread.join(timeout=10)
+    qtbot.waitUntil(lambda: win._last_run_label.text() != "", timeout=2000)
+    qtbot.wait(_DELAY_MS * 10)  # past the grace, and past a second notice
+
+
+def test_real_errored_run_gives_one_sticky_notice(
+    win: _main_window.MicroManagerGUI,
+    core: CMMCorePlus,
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End to end: the runner, the tracked thread and the queued delivery."""
+    monkeypatch.setattr(threading, "excepthook", _exceptions._threading_hook)
+    core.mda.set_engine(_Engine(fail=True))
+    _run_real(win, core, qtbot)
+
+    (note,) = win.nm.notifications()
+    assert note.sticky is True
+    assert note.severity == "error"
+    assert note.message == "Acquisition ended with an error: exec kaput"
+    assert win._last_run_label.text().startswith("Last run: ERRORED at ")
+
+
+def test_real_errored_run_with_slow_writer_gives_one_notice(
+    win: _main_window.MicroManagerGUI,
+    core: CMMCorePlus,
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(threading, "excepthook", _exceptions._threading_hook)
+    core.mda.set_engine(_Engine(fail=True))
+    _run_real(win, core, qtbot, output=_SlowWriter())
+
+    (note,) = win.nm.notifications()
+    assert note.message == "Acquisition ended with an error: exec kaput"
+
+
+def test_real_healthy_run_shows_only_the_label(
+    win: _main_window.MicroManagerGUI, core: CMMCorePlus, qtbot: QtBot
+) -> None:
+    core.mda.set_engine(_Engine(fail=False))
+    _run_real(win, core, qtbot)
+
+    assert win._last_run_label.text().startswith("Last run: COMPLETED at ")
+    assert win.nm.notifications() == ()
+
+
+def test_threading_hook_survives_a_failing_thread_check(
+    win: _main_window.MicroManagerGUI,
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    def _fail(thread: threading.Thread | None) -> bool:
+        raise RuntimeError("check broke")
+
+    monkeypatch.setattr(_exceptions, "is_mda_thread", _fail)
+    monkeypatch.setattr(threading, "excepthook", _exceptions._threading_hook)
+
+    def _boom() -> None:
+        raise RuntimeError("original failure")
+
+    with caplog.at_level(logging.ERROR, logger="pymmcore_gui._exceptions"):
+        _raise_in_thread(threading.Thread(target=_boom, name="w"))
+    qtbot.waitUntil(lambda: bool(win.nm.notifications()), timeout=2000)
+
+    (note,) = win.nm.notifications()
+    assert note.message.startswith("thread w: original failure")
+    assert any("could not tell" in r.getMessage() for r in caplog.records)
+
+
 # ---------------------------------------------------------------- GUI-02
 
 
@@ -347,6 +494,86 @@ def test_find_logged_prefers_the_newest() -> None:
     assert found is not None
     assert found.details == "new"
     assert find_logged(id(exc) + 1) is None
+
+
+def _open_traceback_text(win: _main_window.MicroManagerGUI, index: int) -> str:
+    note = win.nm.notifications()[index]
+    assert note.on_action is not None
+    log = win.get_widget(WidgetAction.EXCEPTION_LOG)
+    log._traceback_area.clear()
+    note.on_action("See traceback")
+    return str(log._traceback_area.toPlainText())
+
+
+def test_each_notice_opens_the_traceback_of_its_own_error(
+    win: _main_window.MicroManagerGUI,
+) -> None:
+    """Freed exceptions give their ``id()`` to later ones; notices must not mix up."""
+    n = 30
+    for i in range(n):
+        try:
+            raise RuntimeError(f"error number {i}")
+        except RuntimeError as exc:
+            record_exception(type(exc), exc, exc.__traceback__)
+            win._on_exception(exc)
+            del exc
+        gc.collect()
+
+    assert len(win.nm.notifications()) == n
+    for i in range(n):
+        assert f"RuntimeError: error number {i}\n" in _open_traceback_text(win, i)
+
+
+def test_notice_keeps_its_traceback_when_the_id_is_logged_again(
+    win: _main_window.MicroManagerGUI,
+) -> None:
+    """Deterministic form of the id reuse: a later record carries the same key."""
+    try:
+        raise RuntimeError("the run-ending error")
+    except RuntimeError as exc:
+        record_exception(type(exc), exc, exc.__traceback__)
+        win._on_exception(exc)
+        key = id(exc)
+    EXCEPTION_LOG.append(LoggedException("ValueError", "unrelated", "unrelated", key))
+
+    assert "the run-ending error" in _open_traceback_text(win, 0)
+
+
+def test_notice_of_an_unrecorded_exception_shows_no_other_traceback(
+    win: _main_window.MicroManagerGUI,
+) -> None:
+    """An exception emitted without being recorded must not open another's text."""
+    exc = RuntimeError("never recorded")
+    EXCEPTION_LOG.append(LoggedException("ValueError", "other", "other text", id(exc)))
+    win._on_exception(exc)
+
+    assert _open_traceback_text(win, 0) == ""
+
+
+def test_record_exception_never_raises() -> None:
+    class Unprintable(Exception):
+        def __str__(self) -> str:
+            raise RuntimeError("no str")
+
+    exc = Unprintable()
+    record = record_exception(type(exc), exc, None)
+
+    assert record in EXCEPTION_LOG
+    assert record.type_name == "Unprintable"
+    assert record.message  # a fallback text, not an error
+
+
+def test_record_exception_survives_a_traceback_that_cannot_be_formatted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fail(*args: Any) -> str:
+        raise RuntimeError("format broke")
+
+    monkeypatch.setattr(_exceptions, "format_exception_text", _fail)
+    record = record_exception(ValueError, ValueError("v"), None)
+
+    assert "ValueError: v" in record.details
+    assert "could not format traceback" in record.details
 
 
 @pytest.mark.parametrize("debug", [False, True])
@@ -505,7 +732,9 @@ def test_quit_safety_net_logs_a_shutdown_failure(
 
     monkeypatch.setattr(shutdown, "shutdown_mmcore", _fail)
     with caplog.at_level(logging.ERROR, logger="pymmcore_gui._app"):
-        qapp.aboutToQuit.emit()
+        # the quit handler's body; the app-wide ``aboutToQuit`` is left alone, as it
+        # also stops other widgets' event loops for the rest of the session
+        _app._shutdown_on_quit(win)
 
     records = [r for r in caplog.records if r.name == "pymmcore_gui._app"]
     assert records, "the safety net swallowed the failure without a log line"

@@ -45,9 +45,13 @@ from superqt import QIconifyIcon
 from ._argus_stream import ArgusStreamSession, ArgusTunnelManager, StreamState
 from ._argus_stream import _log as argus_log
 from ._design import apply_dock_style
-from ._exceptions import is_persistent_notice, register_mda_core
+from ._exceptions import find_logged, is_persistent_notice, register_mda_core
 from ._mda_dock_retention import MdaDockRetention
-from ._mmcore_shutdown import shutdown_mmcore, track_mda_thread
+from ._mmcore_shutdown import (
+    _LAST_MDA_THREAD_ATTR,
+    shutdown_mmcore,
+    track_mda_thread,
+)
 from ._ndv_viewers import NDVViewersManager
 from ._notification_manager import NotificationManager
 from ._settings import USER_DATA_DIR, Settings
@@ -59,6 +63,7 @@ from .widgets._mode_toolbar import ModeToolBar
 from .widgets._toolbars import OCToolBar
 
 if TYPE_CHECKING:
+    import threading
     from collections.abc import Mapping
 
     import ndv
@@ -158,11 +163,12 @@ class _ArgusStatusRelay(QObject):
 
 
 class _RunOutcomeRelay(QObject):
-    """Marshals the end of an MDA run onto the GUI thread.
+    """Carries the end of an MDA run to the window's GUI-thread slot.
 
-    ``core.mda.events.sequenceFinished`` is emitted from the MDA thread, which can't
-    touch Qt widgets; a signal on a QObject that lives on the GUI thread is queued
-    across threads by Qt, as for :class:`_ArgusStatusRelay`.
+    The app uses the Qt signal backend, so ``core.mda.events.sequenceFinished`` is
+    already delivered on the GUI thread (queued from the MDA thread). The relay keeps
+    the handler free of widget access and lets it be called from any thread, as for
+    :class:`_ArgusStatusRelay`.
     """
 
     # finish reason ("completed", "canceled", "errored"), wall time, monotonic time
@@ -324,6 +330,7 @@ class MicroManagerGUI(QMainWindow):
         # run that ended in an error, to tell whether that run's exception was shown.
         self._last_sticky_error_t = 0.0
         self._errored_run_t = 0.0
+        self._errored_run_thread: threading.Thread | None = None
         if app := QApplication.instance():
             if hasattr(app, "exceptionRaised"):
                 cast("MMQApplication", app).exceptionRaised.connect(self._on_exception)
@@ -1131,7 +1138,12 @@ class MicroManagerGUI(QMainWindow):
             self._notification_manager.show_warning_message(message, sticky=True)
 
     def _on_mda_sequence_finished(self, *_: Any) -> None:
-        """Note how the run ended (runs on the MDA thread; touches no widget)."""
+        """Note how the run ended and hand it to the GUI thread (touches no widget).
+
+        With the Qt signal backend the app forces, this bound method is queued to the
+        GUI thread, so the finish reason and the time stamp are read when the event is
+        delivered, shortly after the run ended, not on the MDA thread.
+        """
         try:
             status = getattr(self._mmc.mda, "status", None)
             reason = getattr(status, "finish_reason", None)
@@ -1151,10 +1163,18 @@ class MicroManagerGUI(QMainWindow):
         self._last_run_label.setToolTip(time.strftime("%Y-%m-%d %H:%M:%S", when))
         if outcome == "errored":
             self._errored_run_t = monotonic_t
+            # The run's thread re-raises only after the output handlers have flushed,
+            # which can take longer than the grace period; wait for it (see below).
+            self._errored_run_thread = getattr(self._mmc, _LAST_MDA_THREAD_ATTR, None)
             self._errored_run_timer.start()
 
     def _notify_errored_run_if_unreported(self) -> None:
         """Show a sticky notice if a run ended in an error and nothing else said so."""
+        thread = self._errored_run_thread
+        if thread is not None and thread.is_alive():
+            # Still flushing its writers: its exception has not left the thread yet.
+            self._errored_run_timer.start()
+            return
         if self._last_sticky_error_t >= self._errored_run_t:
             return  # the run's exception already got a sticky notice
         self._notification_manager.show_error_message(
@@ -1166,14 +1186,18 @@ class MicroManagerGUI(QMainWindow):
     def _on_exception(self, exc: BaseException) -> None:
         """Show a notification when an exception is raised."""
         see_tb = "See traceback"
-        # Keep the id, not the exception: the notification outlives the call and a
-        # live exception would keep its traceback (frames and locals) in memory.
-        key = id(exc)
+        # Find the log entry now, while ``exc`` is alive: an ``id()`` is reused once an
+        # exception is freed, so a lookup at click time could open another error's
+        # text. The closure keeps the entry (text only), not the exception, whose
+        # traceback (frames and locals) would stay in memory as long as the notice.
+        record = find_logged(id(exc))
+        if record is not None and record.message != str(exc):
+            record = None  # emitted without being recorded; the id belongs to another
 
         def _open_traceback(choice: str | None) -> None:
             if choice == see_tb:
                 log = self.get_widget(WidgetAction.EXCEPTION_LOG)
-                log.show_logged(key)
+                log.show_record(record)
                 log.show()
 
         sticky = is_persistent_notice(exc)

@@ -102,6 +102,21 @@ class MMQApplication(QApplication):
         self.aboutToQuit.connect(WorkerBase.await_workers)
 
 
+def _shutdown_on_quit(win: MicroManagerGUI) -> None:
+    """Shut the core down when the app quits (``aboutToQuit``).
+
+    Safety net for exit paths that bypass ``MicroManagerGUI.closeEvent`` (e.g.
+    ``app.quit()`` from the embedded console). Idempotent: calling this after
+    ``closeEvent`` already ran is a cheap no-op. Never raises; a failure is logged.
+    """
+    try:
+        from pymmcore_gui._mmcore_shutdown import shutdown_mmcore
+
+        shutdown_mmcore(win.mmcore, camera_worker_service=win._camera_worker_service)
+    except Exception:
+        logger.exception("Error during mmcore shutdown on quit")
+
+
 def create_mmgui(
     *,
     mm_config: Path | str | None | Literal[False] = None,
@@ -218,20 +233,7 @@ def create_mmgui(
 
     win.bufferReady.connect(_on_startup_ready)
 
-    def _on_about_to_quit() -> None:
-        # Safety net for exit paths that bypass MicroManagerGUI.closeEvent
-        # (e.g. app.quit() from the embedded console). Idempotent: calling
-        # this after closeEvent already ran is a cheap no-op.
-        try:
-            from pymmcore_gui._mmcore_shutdown import shutdown_mmcore
-
-            shutdown_mmcore(
-                win.mmcore, camera_worker_service=win._camera_worker_service
-            )
-        except Exception:
-            logger.exception("Error during mmcore shutdown on quit")
-
-    app.aboutToQuit.connect(_on_about_to_quit)
+    app.aboutToQuit.connect(lambda: _shutdown_on_quit(win))
 
     # Optional auto-close delay for test_bundle.py
     if quit_s := os.environ.get("PYMMGUI_TEST_QUIT_AFTER"):
