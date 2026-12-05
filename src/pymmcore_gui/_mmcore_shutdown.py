@@ -39,13 +39,17 @@ def _mda_cancel_timeout_s(hw: HardwareConstants) -> float:
     """How long a cancelled MDA on camera workers can take to stop.
 
     The engine sees a cancel only when ``exec_event`` yields its next frame.
-    Until then it may be waiting for an arm (``worker_arm_timeout_s``) or for
-    a frame (the ``iter_frames`` stall guard); either wait ends in its
-    ``finally``, which runs ``stop_and_drain`` (``worker_shutdown_timeout_s``)
-    before teardown.
+    Until then it may wait for an arm (``worker_arm_timeout_s``) and then for
+    a frame (the ``iter_frames`` stall guard); the two waits run one after the
+    other, and the ``finally`` that follows runs ``stop_and_drain``
+    (``worker_shutdown_timeout_s``) before teardown.
     """
-    first_wait = max(hw.worker_arm_timeout_s, DEFAULT_STALL_TIMEOUT_S)
-    return first_wait + hw.worker_shutdown_timeout_s + _MDA_TEARDOWN_TIMEOUT_S
+    return (
+        hw.worker_arm_timeout_s
+        + DEFAULT_STALL_TIMEOUT_S
+        + hw.worker_shutdown_timeout_s
+        + _MDA_TEARDOWN_TIMEOUT_S
+    )
 
 
 _MDA_CANCEL_TIMEOUT_S = _mda_cancel_timeout_s(HardwareConstants())
@@ -114,7 +118,7 @@ def shutdown_mmcore(
        the workers down under it cuts the current volume short (a worker's
        early ``StoppedMsg`` reads as a normal end) and frees shared memory the
        thread may be reading. *mda_cancel_timeout* (default: the engine's arm
-       or stall wait plus its drain, plus teardown) covers that thread's own
+       wait, stall wait and drain, plus teardown) covers that thread's own
        stop path. If it times out, that is logged at ERROR and the rest of the
        sequence runs anyway.
     2. *camera_worker_service*, if given and active, is shut down before
@@ -124,9 +128,11 @@ def shutdown_mmcore(
        Live and an MDA never hold the workers together, so step 1 does not
        delay stopping Live.
     3. Live on the main core; then, only if step 1 did not run, the (no-op)
-       MDA cancel; then lasers, background readers and ``unloadAllDevices``.
-       With no MDA running, the steps are the same, in the same order, as
-       before step 1 existed.
+       MDA cancel, joined for at most ``_MDA_TEARDOWN_TIMEOUT_S`` (the old
+       budget); then lasers, background readers and ``unloadAllDevices``.
+       With no MDA running, including a live MDA thread whose runner is
+       already idle (it is only flushing saved data), the steps are the same,
+       in the same order and with the same bounds, as before step 1 existed.
     """
     if mda_thread is None:
         mda_thread = getattr(mmc, _LAST_MDA_THREAD_ATTR, None)
@@ -142,7 +148,9 @@ def shutdown_mmcore(
         )
     _stop_live(mmc, live_stop_timeout)
     if not mda_cancelled:
-        _cancel_mda_and_wait(mmc, mda_thread, mda_cancel_timeout)
+        _cancel_mda_and_wait(
+            mmc, mda_thread, min(mda_cancel_timeout, _MDA_TEARDOWN_TIMEOUT_S)
+        )
     _close_lasers()
     _quiesce_background_reads(worker_quiesce_timeout)
     _run_with_timeout(mmc.unloadAllDevices, unload_timeout, "unloadAllDevices")
@@ -170,19 +178,24 @@ def _stop_live(mmc: CMMCorePlus, timeout_s: float) -> None:
 
 
 def _mda_is_running(mmc: CMMCorePlus, mda_thread: Thread | None) -> bool:
-    """Whether an MDA is still running, or its thread is still alive.
+    """Whether the MDA runner is in the middle of a run.
 
-    The thread is checked too: after a cancel request ``is_running()`` can be
-    False while the thread is still inside the engine (see
-    :func:`track_mda_thread`).
+    Decided on the runner's phase: anything but IDLE (PREPARING through
+    FINISHING, which includes ``teardown_sequence``, where ``is_running()`` is
+    already False) counts, as long as the MDA thread, if known, is alive. An
+    IDLE runner does not count even when its thread is still alive: the thread
+    then only waits for the save handlers to flush, and nothing it does
+    touches the camera workers.
     """
-    if mda_thread is not None and mda_thread.is_alive():
-        return True
+    from pymmcore_plus.mda import RunState
+
     try:
-        return bool(mmc.mda.is_running())
+        if mmc.mda.status.phase is RunState.IDLE:
+            return False
     except Exception:
         logger.exception("Error checking whether an MDA is running during shutdown")
         return False
+    return mda_thread is None or mda_thread.is_alive()
 
 
 def _cancel_mda_and_wait(
@@ -209,8 +222,10 @@ def _cancel_mda_and_wait(
     else:
         # No thread handle available (e.g. an MDA started outside the GUI's
         # MDA widget). Best-effort fallback.
-        _wait_until(lambda: not mmc.mda.is_running(), timeout_s)
-        if timeout_level >= logging.ERROR and mmc.mda.is_running():
+        # Wait on the runner's phase, not is_running(), which is already False
+        # while teardown_sequence still runs.
+        _wait_until(lambda: not _mda_is_running(mmc, None), timeout_s)
+        if timeout_level >= logging.ERROR and _mda_is_running(mmc, None):
             logger.log(
                 timeout_level,
                 "MDA did not stop within %.1fs; continuing shutdown anyway",

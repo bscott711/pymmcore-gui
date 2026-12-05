@@ -2,9 +2,16 @@ from __future__ import annotations
 
 import threading
 import time
+from types import SimpleNamespace
 from unittest.mock import patch
 
-from pymmcore_gui._mmcore_shutdown import shutdown_mmcore, track_mda_thread
+from pymmcore_plus.mda import RunState
+
+from pymmcore_gui._mmcore_shutdown import (
+    _MDA_TEARDOWN_TIMEOUT_S,
+    shutdown_mmcore,
+    track_mda_thread,
+)
 
 
 def test_shutdown_unloads_all_devices(mmcore) -> None:
@@ -110,29 +117,47 @@ def test_shutdown_tolerates_undead_mda_thread(mmcore) -> None:
 # thread: the camera worker service shutdown, stopping Live on the main core,
 # the MDA cancel and join, closing lasers, waiting for background readers and
 # unloading devices. Read-only queries (isSequenceRunning, mda.is_running,
-# Thread.is_alive) are not recorded.
+# Thread.is_alive, mda.status) are not recorded.
 
 
 class _FakeMDA:
-    def __init__(self, calls: list[str], running: bool) -> None:
+    """A runner with a phase. ``cancel`` ends the run (phase *after_cancel*)."""
+
+    def __init__(
+        self,
+        calls: list[str],
+        phase: RunState,
+        after_cancel: RunState = RunState.IDLE,
+    ) -> None:
         self._calls = calls
-        self._running = running
+        self._phase = phase
+        self._after_cancel = after_cancel
+
+    @property
+    def status(self) -> SimpleNamespace:
+        return SimpleNamespace(phase=self._phase)
 
     def cancel(self) -> None:
         self._calls.append("mda.cancel")
-        self._running = False
+        if self._phase is not RunState.IDLE:
+            self._phase = self._after_cancel
 
     def is_running(self) -> bool:
-        return self._running
+        return self._phase not in (RunState.IDLE, RunState.FINISHING)
 
 
 class _FakeCore:
     def __init__(
-        self, calls: list[str], *, mda_running: bool = False, live: bool = False
+        self,
+        calls: list[str],
+        *,
+        mda_phase: RunState = RunState.IDLE,
+        mda_after_cancel: RunState = RunState.IDLE,
+        live: bool = False,
     ) -> None:
         self._calls = calls
         self._live = live
-        self.mda = _FakeMDA(calls, mda_running)
+        self.mda = _FakeMDA(calls, mda_phase, mda_after_cancel)
 
     def isSequenceRunning(self) -> bool:
         return self._live
@@ -250,6 +275,48 @@ def test_shutdown_order_without_mda_is_unchanged() -> None:
     )
     assert calls == _NO_MDA_FINISHED_THREAD_ORDER
 
+    # A live MDA thread whose runner is already IDLE: it only waits for the
+    # save handlers to flush. The order is the old one, and the join keeps the
+    # old 10 s bound even though the default budget is longer.
+    calls = []
+    thread = _FakeThread(calls, alive=True)
+    _run_shutdown(
+        _FakeCore(calls, live=True),
+        calls,
+        mda_thread=thread,
+        service=_FakeService(calls),
+    )
+    assert calls == [
+        "service.shutdown",
+        "stopSequenceAcquisition",
+        "mda.cancel",
+        "mda_thread.join",
+        "close_lasers",
+        "quiesce_background_reads",
+        "unloadAllDevices",
+    ]
+    assert thread.join_timeouts == [10.0]
+
+    calls = []
+    thread = _FakeThread(calls, alive=True)
+    _run_shutdown(
+        _FakeCore(calls), calls, mda_thread=thread, service=_FakeService(calls)
+    )
+    assert calls == _NO_MDA_FINISHED_THREAD_ORDER
+    assert thread.join_timeouts == [10.0]
+
+    # A caller's smaller budget is kept.
+    calls = []
+    thread = _FakeThread(calls, alive=True)
+    _run_shutdown(
+        _FakeCore(calls),
+        calls,
+        mda_thread=thread,
+        service=_FakeService(calls),
+        mda_cancel_timeout=0.5,
+    )
+    assert thread.join_timeouts == [0.5]
+
 
 _MDA_FIRST_ORDER = [
     "mda.cancel",
@@ -268,27 +335,28 @@ def test_shutdown_cancels_and_joins_mda_before_worker_service() -> None:
     calls: list[str] = []
     thread = _FakeThread(calls, alive=True)
     _run_shutdown(
-        _FakeCore(calls, mda_running=True),
+        _FakeCore(calls, mda_phase=RunState.ACQUIRING),
         calls,
         mda_thread=thread,
         service=_FakeService(calls),
     )
     assert calls == _MDA_FIRST_ORDER
 
-    # is_running() already False after a cancel request, thread still alive.
+    # is_running() already False (the runner is FINISHING, inside
+    # teardown_sequence) while the thread is still alive.
     calls = []
     _run_shutdown(
-        _FakeCore(calls, mda_running=False),
+        _FakeCore(calls, mda_phase=RunState.FINISHING),
         calls,
         mda_thread=_FakeThread(calls, alive=True),
         service=_FakeService(calls),
     )
     assert calls == _MDA_FIRST_ORDER
 
-    # No thread handle: cancel and wait on is_running() before the service.
+    # No thread handle: cancel and wait for the runner before the service.
     calls = []
     _run_shutdown(
-        _FakeCore(calls, mda_running=True),
+        _FakeCore(calls, mda_phase=RunState.ACQUIRING),
         calls,
         mda_thread=None,
         service=_FakeService(calls),
@@ -306,12 +374,29 @@ def test_default_mda_join_covers_engine_stall_and_drain() -> None:
     calls: list[str] = []
     thread = _FakeThread(calls, alive=True)
     _run_shutdown(
-        _FakeCore(calls, mda_running=True), calls, mda_thread=thread, service=None
+        _FakeCore(calls, mda_phase=RunState.ACQUIRING),
+        calls,
+        mda_thread=thread,
+        service=None,
     )
     (join_timeout,) = thread.join_timeouts
     assert join_timeout is not None
     assert join_timeout > DEFAULT_STALL_TIMEOUT_S + hw.worker_shutdown_timeout_s
     assert join_timeout > hw.worker_arm_timeout_s + hw.worker_shutdown_timeout_s
+    # The arm wait and the stall wait run one after the other in exec_event.
+    assert (
+        join_timeout
+        > hw.worker_arm_timeout_s
+        + DEFAULT_STALL_TIMEOUT_S
+        + hw.worker_shutdown_timeout_s
+    )
+    # ... and still leaves the full teardown budget after those waits.
+    assert join_timeout >= (
+        hw.worker_arm_timeout_s
+        + DEFAULT_STALL_TIMEOUT_S
+        + hw.worker_shutdown_timeout_s
+        + _MDA_TEARDOWN_TIMEOUT_S
+    )
 
 
 def test_engine_stall_timeouts_match_pool_default() -> None:
@@ -353,7 +438,7 @@ def test_shutdown_continues_when_mda_join_times_out(caplog) -> None:  # type: ig
     thread = _FakeThread(calls, alive=True, stuck=True)
     with caplog.at_level(logging.WARNING, logger="pymmcore_gui"):
         _run_shutdown(
-            _FakeCore(calls, mda_running=True),
+            _FakeCore(calls, mda_phase=RunState.ACQUIRING),
             calls,
             mda_thread=thread,
             service=_FakeService(calls),
@@ -364,3 +449,56 @@ def test_shutdown_continues_when_mda_join_times_out(caplog) -> None:  # type: ig
     assert thread.join_timeouts == [0.05]
     errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
     assert any("did not finish within" in r.getMessage() for r in errors)
+
+
+def test_shutdown_without_thread_waits_for_runner_teardown(caplog) -> None:  # type: ignore[no-untyped-def]
+    """With no thread handle the wait ends when the runner is IDLE, not when
+    is_running() turns False (the start of FINISHING, before teardown_sequence
+    has run); a runner stuck in FINISHING is reported at ERROR."""
+    import logging
+
+    calls: list[str] = []
+    core = _FakeCore(
+        calls,
+        mda_phase=RunState.ACQUIRING,
+        mda_after_cancel=RunState.FINISHING,
+    )
+    with caplog.at_level(logging.WARNING, logger="pymmcore_gui"):
+        start = time.monotonic()
+        _run_shutdown(
+            core,
+            calls,
+            mda_thread=None,
+            service=_FakeService(calls),
+            mda_cancel_timeout=0.3,
+        )
+        elapsed = time.monotonic() - start
+    assert elapsed >= 0.3
+    assert not core.mda.is_running()
+    errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+    assert any("did not stop within" in r.getMessage() for r in errors)
+    assert calls[0] == "mda.cancel"
+    assert calls[1] == "service.shutdown"
+
+
+def test_mda_phase_check_failure_takes_the_old_order(caplog) -> None:  # type: ignore[no-untyped-def]
+    """If the runner's phase cannot be read, shutdown logs it and runs the
+    steps in the old order."""
+    import logging
+
+    calls: list[str] = []
+    core = _FakeCore(calls)
+
+    class _Broken:
+        @property
+        def status(self) -> None:
+            raise RuntimeError("boom")
+
+        def cancel(self) -> None:
+            calls.append("mda.cancel")
+
+    core.mda = _Broken()  # type: ignore[assignment]
+    with caplog.at_level(logging.WARNING, logger="pymmcore_gui"):
+        _run_shutdown(core, calls, mda_thread=None, service=_FakeService(calls))
+    assert calls == _NO_MDA_ORDER
+    assert any("whether an MDA is running" in r.getMessage() for r in caplog.records)
