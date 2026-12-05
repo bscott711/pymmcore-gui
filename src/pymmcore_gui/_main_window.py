@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import logging
 import sys
-import weakref
 import time
+import weakref
 from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
