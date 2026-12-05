@@ -9,14 +9,18 @@ from __future__ import annotations
 import json
 import logging
 import os
+import subprocess
+import sys
 import threading
+import time
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import patch
 
 import pytest
 
-from pymmcore_gui import _settings
+from pymmcore_gui import _exceptions, _settings
 from pymmcore_gui._settings import SettingsV1, SliceCalibrationV1
 
 if TYPE_CHECKING:
@@ -86,11 +90,22 @@ def test_overlapping_flushes_leave_valid_json_and_the_last_state(
     barrier = threading.Barrier(len(states))
     errors: list[str] = []
 
+    def read_file() -> str:
+        # Windows: a read that lands on the writer's rename can be refused
+        for attempt in range(5):
+            try:
+                return settings_file.read_text(encoding="utf-8")
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.02)
+        raise AssertionError("unreachable")
+
     def flush_many(pair: list[SettingsV1]) -> None:
         barrier.wait()
         for i in range(25):
             pair[i % 2].flush(timeout=10)
-            text = settings_file.read_text(encoding="utf-8")
+            text = read_file()
             try:
                 on_disk = json.loads(text)
             except ValueError as e:
@@ -104,6 +119,7 @@ def test_overlapping_flushes_leave_valid_json_and_the_last_state(
         t.start()
     for t in threads:
         t.join(30)
+    assert not any(t.is_alive() for t in threads)
     assert not errors, f"{len(errors)} bad reads, first: {errors[0]}"
 
     last = _state(12, 99)
@@ -179,6 +195,19 @@ class _CrashingFile:
         return getattr(self._f, name)
 
 
+def _record_reports(
+    monkeypatch: pytest.MonkeyPatch,
+) -> list[tuple[BaseException, str]]:
+    """Replace the GUI error notification by a list of what is reported to it."""
+    reported: list[tuple[BaseException, str]] = []
+
+    def record(exc: BaseException, context: str = "") -> None:
+        reported.append((exc, context))
+
+    monkeypatch.setattr(_exceptions, "report_background_exception", record)
+    return reported
+
+
 def test_a_write_that_fails_halfway_leaves_the_previous_file(
     settings_file: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -195,6 +224,7 @@ def test_a_write_that_fails_halfway_leaves_the_previous_file(
         return _CrashingFile(f) if "w" in mode else f
 
     caplog.set_level(logging.ERROR, logger=LOGGER)
+    reported = _record_reports(monkeypatch)
     with monkeypatch.context() as m:
         m.setattr(Path, "open", crashing_open)
         _state(200, 2).flush(timeout=10)  # must not raise
@@ -203,10 +233,14 @@ def test_a_write_that_fails_halfway_leaves_the_previous_file(
     assert sorted(p.name for p in settings_file.parent.iterdir()) == [
         settings_file.name
     ]  # no temporary file left behind
-    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    errors = [
+        r for r in caplog.records if r.levelno == logging.ERROR and r.name == LOGGER
+    ]
     assert len(errors) == 1
     assert "previous file is unchanged" in errors[0].getMessage()
     assert errors[0].exc_info is not None  # with the traceback
+    # and the failure reaches the GUI notification, as it did before atomic writes
+    assert [(type(e), c) for e, c in reported] == [(OSError, "settings save")]
 
     # the next write works again
     after = _state(3, 3)
@@ -215,16 +249,20 @@ def test_a_write_that_fails_halfway_leaves_the_previous_file(
 
 
 def test_a_flush_that_cannot_serialize_logs_and_does_not_raise(
-    settings_file: Path, caplog: pytest.LogCaptureFixture
+    settings_file: Path,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     s = _state(1, 1)
     s.flush(timeout=10)
     previous = settings_file.read_bytes()
     s.last_config = object()  # type: ignore[assignment]  # assignment is not validated
     caplog.set_level(logging.ERROR, logger=LOGGER)
+    reported = _record_reports(monkeypatch)
     s.flush(timeout=10)
     assert settings_file.read_bytes() == previous
     assert any("not saved" in r.getMessage() for r in caplog.records)
+    assert [c for _, c in reported] == ["settings save"]
 
 
 def test_no_writer_thread_is_left_after_flushes_complete(settings_file: Path) -> None:
@@ -235,6 +273,28 @@ def test_no_writer_thread_is_left_after_flushes_complete(settings_file: Path) ->
     _state(2, 7).flush(timeout=10)
     assert _settings._WRITER.wait_idle(timeout=10)
     assert _writer_threads() == []
+
+
+def test_the_writer_survives_a_write_that_raises(
+    settings_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If a write ever raises, the next flush must still start a write."""
+    real_write = _settings._write_file_atomic
+    calls: list[str] = []
+
+    def failing_once(path: Path, text: str) -> None:
+        calls.append(text)
+        if len(calls) == 1:
+            raise RuntimeError("the failure handler itself failed")
+        real_write(path, text)
+
+    monkeypatch.setattr(_settings, "_write_file_atomic", failing_once)
+    _state(1, 1).flush(timeout=10)  # returns: the failed write is marked done
+    assert _settings._WRITER.wait_idle(timeout=10)  # and the writer thread ended
+    assert _writer_threads() == []
+    after = _state(2, 2)
+    after.flush(timeout=10)
+    assert settings_file.read_text(encoding="utf-8") == after._settings_json()
 
 
 # ---- the bytes written are unchanged ------------------------------------------------
@@ -395,6 +455,129 @@ def test_an_unreadable_file_is_kept_aside_and_defaults_are_used(
     assert len(copies) == 2
     assert copy.read_bytes() == CORRUPT
     assert {c.read_bytes() for c in copies} == {CORRUPT, b"[]"}
+
+
+def _posix_only() -> None:
+    if os.name != "posix":
+        pytest.skip("file modes and symbolic links as tested here are POSIX")
+
+
+def test_a_read_that_fails_at_first_is_tried_again(
+    settings_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A file held by another process for a moment is read soon after."""
+    settings_file.write_text(json.dumps(KEPT), encoding="utf-8")
+    real_content = _settings.MMGuiUserPrefsSource.content
+    calls: list[int] = []
+
+    def locked_twice() -> str:
+        calls.append(1)
+        if len(calls) <= 2:
+            raise PermissionError(13, "locked")
+        return real_content()
+
+    monkeypatch.setattr(_settings.MMGuiUserPrefsSource, "content", locked_twice)
+    s = SettingsV1()
+    assert len(calls) == 3
+    assert s.galvo.live_offset_deg == -0.31
+    assert _copies(settings_file) == []  # nothing was unreadable in the end
+
+
+def test_a_file_that_cannot_be_opened_is_moved_aside_and_survives(
+    settings_file: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    _posix_only()
+    if os.geteuid() == 0:
+        pytest.skip("root can read a file with mode 0")
+    valid = json.dumps({"galvo": {"live_offset_deg": -0.31}})
+    settings_file.write_text(valid, encoding="utf-8")
+    settings_file.chmod(0)
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    try:
+        with pytest.warns(RuntimeWarning, match="Failed to read settings"):
+            s = SettingsV1()
+        assert s.galvo.live_offset_deg == -0.26  # the app starts on defaults
+        (copy,) = _copies(settings_file)
+        assert not settings_file.exists()  # the file was moved, not left to be replaced
+        copy.chmod(0o600)
+        assert copy.read_text(encoding="utf-8") == valid
+        errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+        assert any(str(copy) in r.getMessage() for r in errors)
+
+        s.flush(timeout=10)  # the first save writes the new file beside the copy
+        assert copy.read_text(encoding="utf-8") == valid
+    finally:
+        for p in settings_file.parent.iterdir():
+            p.chmod(0o600)
+
+
+def test_a_save_keeps_the_mode_of_the_file(settings_file: Path) -> None:
+    _posix_only()
+    _state(1, 1).flush(timeout=10)
+    settings_file.chmod(0o600)
+    _state(2, 2).flush(timeout=10)
+    assert settings_file.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_save_to_a_symbolic_link_updates_its_target(
+    settings_file: Path, tmp_path: Path
+) -> None:
+    _posix_only()
+    target_dir = tmp_path / "elsewhere"
+    target_dir.mkdir()
+    target = target_dir / "real_settings.json"
+    target.write_text("{}", encoding="utf-8")
+    settings_file.symlink_to(target)
+    state = _state(3, 3)
+    state.flush(timeout=10)
+    assert settings_file.is_symlink()
+    assert target.read_text(encoding="utf-8") == state._settings_json()
+    assert sorted(p.name for p in target_dir.iterdir()) == [target.name]
+
+
+def test_a_flush_made_by_an_exit_callback_is_completed(tmp_path: Path) -> None:
+    """A save requested while the interpreter exits is written, not cut off."""
+    path = tmp_path / "pmm_settings.json"
+    script = """
+import atexit, sys
+from pathlib import Path
+from pymmcore_gui import _settings
+_settings.SETTINGS_FILE_NAME = Path(sys.argv[1])
+_settings.TESTING = True  # build the defaults without reading the user's file
+s = _settings.SettingsV1()
+s.galvo.live_offset_deg = -0.31
+_settings.TESTING = False
+atexit.register(s.flush)
+"""
+    env = {k: v for k, v in os.environ.items() if k != "PYTEST_VERSION"}
+    env["QT_QPA_PLATFORM"] = "offscreen"
+    run = subprocess.run(
+        [sys.executable, "-c", script, str(path)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=120,
+    )
+    assert run.returncode == 0, run.stderr
+    assert json.loads(path.read_text(encoding="utf-8")) == {
+        "galvo": {"live_offset_deg": -0.31}
+    }
+    assert sorted(p.name for p in tmp_path.iterdir()) == [path.name]
+
+
+def test_a_settings_warning_is_logged_even_when_warnings_are_errors(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    caplog.set_level(logging.WARNING, logger=LOGGER)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        with pytest.raises(RuntimeWarning, match="a value is not used"):
+            _settings._settings_warning("a value is not used", ("galvo", "x"))
+    assert any(
+        "a value is not used" in r.getMessage()
+        and "[settings key galvo.x]" in r.getMessage()
+        for r in caplog.records
+    )
 
 
 # ---- values the model refuses -----------------------------------------------------

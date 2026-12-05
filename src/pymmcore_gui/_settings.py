@@ -1,12 +1,15 @@
+import atexit
 import contextlib
 import json
 import logging
 import math
 import numbers
 import os
+import shutil
 import threading
 import time
 import warnings
+from collections.abc import Iterator
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from pathlib import Path
@@ -73,6 +76,10 @@ class BaseMMSettings(BaseSettings):
     )
 
 
+_READ_ATTEMPTS = 5
+_READ_PAUSE_S = 0.05
+
+
 class MMGuiUserPrefsSource(PydanticBaseSettingsSource):
     """Loads variables from file json file persisted to disk."""
 
@@ -105,10 +112,25 @@ class MMGuiUserPrefsSource(PydanticBaseSettingsSource):
             raise ValueError("Settings file does not contain a dictionary.")
         return values
 
+    @staticmethod
+    def _values_with_retry() -> dict[str, Any]:
+        """``values()``, trying a read that fails with an OS error a few times.
+
+        A file another process holds for a moment (Windows) can be read soon after.
+        """
+        for attempt in range(_READ_ATTEMPTS):
+            try:
+                return MMGuiUserPrefsSource.values()
+            except OSError:
+                if attempt == _READ_ATTEMPTS - 1:
+                    raise
+                time.sleep(_READ_PAUSE_S)
+        raise AssertionError("unreachable")  # pragma: no cover
+
     def _read_settings(self) -> dict[str, Any]:
         """Return the settings values from the source."""
         try:
-            return MMGuiUserPrefsSource.values()
+            return MMGuiUserPrefsSource._values_with_retry()
         except Exception as e:
             # Never block the application from starting because of a settings file,
             # but keep the unreadable file: the next flush writes over it.
@@ -147,8 +169,9 @@ class MMGuiUserPrefsSource(PydanticBaseSettingsSource):
 
 def _settings_warning(message: str, path: tuple[str, ...]) -> None:
     """Warn about a value of the settings file that is not used, and log it."""
-    warnings.warn(message, RuntimeWarning, stacklevel=3)
+    # log first: with warnings turned into errors, the warn call raises
     logger.warning("%s [settings key %s]", message, ".".join(path))
+    warnings.warn(message, RuntimeWarning, stacklevel=3)
 
 
 def _model_annotation(field: FieldInfo) -> type[BaseModel] | None:
@@ -285,22 +308,46 @@ _BUILD_GUARD: ContextVar[_BuildGuard | None] = ContextVar("_BUILD_GUARD", defaul
 _MAX_BUILD_ATTEMPTS = 32
 
 
+def _copy_names(path: Path) -> Iterator[Path]:
+    """Names for a copy of *path* kept aside: ``<stem>.corrupt-<UTC time><suffix>``."""
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for n in range(100):
+        extra = f"-{n}" if n else ""
+        yield path.with_name(f"{path.stem}.corrupt-{stamp}{extra}{path.suffix}")
+
+
+def _move_aside(path: Path) -> Path | None:
+    """Rename a settings file that cannot be opened; return the new name, or None.
+
+    A rename needs no permission to read the file, and it means the next save
+    cannot replace the file: what it held stays under the new name.
+    """
+    for copy in _copy_names(path):
+        if copy.exists():
+            continue
+        os.rename(path, copy)
+        return copy
+    return None
+
+
 def _keep_unreadable_copy(path: Path) -> Path | None:
     """Copy an unreadable settings file aside; return the copy, or None.
 
     The copy is ``<stem>.corrupt-<UTC time><suffix>`` beside *path*. An earlier
-    copy is never overwritten, and a file already copied is not copied again.
+    copy is never overwritten, and a file already copied is not copied again. A
+    file that cannot be opened to copy it is moved aside instead.
     """
     try:
-        data = path.read_bytes()
+        try:
+            data = path.read_bytes()
+        except OSError:
+            logger.exception("Could not read %s to copy it; moving it aside", path)
+            return _move_aside(path)
         for earlier in sorted(path.parent.glob(f"{path.stem}.corrupt-*{path.suffix}")):
             with contextlib.suppress(OSError):
                 if earlier.stat().st_size == len(data) and earlier.read_bytes() == data:
                     return earlier
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-        for n in range(100):
-            extra = f"-{n}" if n else ""
-            copy = path.with_name(f"{path.stem}.corrupt-{stamp}{extra}{path.suffix}")
+        for copy in _copy_names(path):
             try:
                 with open(copy, "xb") as f:
                     f.write(data)
@@ -982,8 +1029,9 @@ class SettingsV1(BaseMMSettings):
         path = SETTINGS_FILE_NAME
         try:
             text = self._settings_json()
-        except Exception:
+        except Exception as exc:
             logger.exception("Could not serialize the settings; not saved")
+            _report_save_failure(exc)
             return
         seq = _WRITER.submit(path, text)
         if timeout:
@@ -1051,14 +1099,28 @@ def _with_unknown_keys(path: Path, text: str) -> str:
 _REPLACE_ATTEMPTS = 10
 
 
+def _report_save_failure(exc: BaseException) -> None:
+    """Show a failed save as an error notification (it is also logged by the caller).
+
+    The write used to run on a bare thread, so a failure reached the thread
+    excepthook, which does this. Never raises.
+    """
+    with contextlib.suppress(Exception):
+        from pymmcore_gui._exceptions import report_background_exception
+
+        report_background_exception(exc, context="settings save")
+
+
 def _write_file_atomic(path: Path, text: str) -> None:
     """Replace the file at *path* with *text*; never raises.
 
     The text goes to a temporary file in the same directory, is flushed and
     fsynced, and is then renamed over *path*, so *path* always holds either the
     previous file or the new one in full. A failure is logged and leaves the
-    previous file as it was.
+    previous file as it was. If *path* is a symbolic link, its target is replaced
+    and the link stays; the mode of an existing file is kept.
     """
+    path = Path(os.path.realpath(path))
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         try:
@@ -1071,6 +1133,9 @@ def _write_file_atomic(path: Path, text: str) -> None:
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
+        if path.exists():
+            with contextlib.suppress(OSError):
+                shutil.copymode(path, tmp)
         for attempt in range(_REPLACE_ATTEMPTS):
             try:
                 os.replace(tmp, path)
@@ -1087,10 +1152,11 @@ def _write_file_atomic(path: Path, text: str) -> None:
                     os.fsync(fd)
                 finally:
                     os.close(fd)
-    except Exception:
+    except Exception as exc:
         logger.exception(
             "Could not save the settings to %s; the previous file is unchanged", path
         )
+        _report_save_failure(exc)
         with contextlib.suppress(OSError):
             tmp.unlink(missing_ok=True)
 
@@ -1183,10 +1249,19 @@ class _SettingsWriter:
                     return
                 path = next(iter(self._pending))
                 seq, text = self._pending.pop(path)
-            self._write(path, seq, text)
+            try:
+                self._write(path, seq, text)
+            except Exception:
+                # Whatever went wrong, the loop must reach the branch above that
+                # clears ``_thread``: else no write is ever started again.
+                with contextlib.suppress(Exception):
+                    logger.exception("Settings writer: write of %s failed", path)
 
 
 _WRITER = _SettingsWriter()
+# A flush made by an exit callback (these run after the interpreter has joined
+# its threads) is finished here, and not cut off while it is being written.
+atexit.register(lambda: _WRITER.wait_idle(10))
 
 
 def reset_to_defaults() -> None:
