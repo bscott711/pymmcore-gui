@@ -28,7 +28,10 @@ pattern shift ``(dk, du, dv)`` and :func:`fit_calibration` fits, by weighted
 least squares with an intercept, the matrix ``M`` in
 ``(dk, du, dv) = M @ (X, Y) + c`` using the stage positions *read back*. A small
 stage-plane tilt (``Dz != 0``) leaks into ``dk`` through ``du``; it is removed by
-``m_k' = m_k + (p cos(theta) / step) * m_u`` (fixed point). With the 2 x 2 matrix
+``m_k' = m_k + s (p cos(theta) / step) * m_u`` (fixed point) with ``s`` the
+:attr:`Geometry.row_sign` (``+1``: camera rows and galvo sweep run the same way).
+The sign is a rig fact; :func:`fit_calibration` also derives the result with the
+opposite sign and flags a result that depends on it. With the 2 x 2 matrix
 ``[[m_k'], [m_v]]`` (rows k' and v, columns X and Y)::
 
     step    = |m_v| / |det|        (um per plane, stage as ruler)
@@ -76,6 +79,7 @@ __all__ = [
     "fit_calibration",
     "from_json_dict",
     "reduce_volume",
+    "strict_json",
     "to_json_dict",
 ]
 
@@ -86,10 +90,24 @@ class CalibrationError(ValueError):
 
 @dataclass(frozen=True)
 class Geometry:
-    """Oblique-plane geometry: camera pixel in the sample and sheet angle."""
+    """Oblique-plane geometry: camera pixel in the sample and sheet angle.
+
+    ``row_sign`` is ``+1`` when camera rows and the galvo sweep run the same way
+    (``y = u p cos(theta) + k step``) and ``-1`` when they run opposite ways
+    (``y = -u p cos(theta) + k step``). It only enters the tilt correction.
+    ``row_sign_confirmed`` is True once the sign has been checked on the
+    microscope; until then a result that depends on it is flagged.
+    """
 
     pixel_um: float = 0.136
     theta_deg: float = 60.0
+    row_sign: int = 1
+    row_sign_confirmed: bool = False
+
+    def __post_init__(self) -> None:
+        """Check the row sign."""
+        if self.row_sign not in (1, -1):
+            raise ValueError(f"row_sign must be +1 or -1, got {self.row_sign!r}")
 
     @property
     def cos_theta(self) -> float:
@@ -735,7 +753,7 @@ def estimate_step_single_axis(
     dx = p * shift.dv
     dz = p * geometry.sin_theta * shift.du
     dy_mag = math.sqrt(max(distance_um**2 - dx**2 - dz**2, 0.0))
-    shear = p * geometry.cos_theta * shift.du
+    shear = geometry.row_sign * p * geometry.cos_theta * shift.du
     sign = 1.0 if shift.dk * nominal_step_um + shear >= 0 else -1.0
     if shift.dk == 0:
         raise CalibrationError("zero plane shift: the move was not along the scan")
@@ -767,9 +785,15 @@ class CalibrationFit:
     from stage Y. ``row_drift_per_um`` is the camera-row shift per um of stage
     move (the stage-plane tilt) and ``stage_tilt_deg`` the equivalent tilt angle.
     ``matrix`` is the fitted ``M`` (rows k, u, v; columns X, Y) before the tilt
-    correction. ``residuals`` are per volume (reference first) in (planes, rows,
-    columns). ``nominal_consistent`` is ``|step - nominal| <= max(k * se, floor *
-    nominal)`` with ``k`` and ``floor`` the arguments of :func:`fit_calibration`.
+    correction. ``step_um_no_tilt_correction`` and ``step_um_opposite_row_sign``
+    are the step without the correction and with the opposite
+    :attr:`Geometry.row_sign`; ``tilt_sign_effect_rel`` is the relative difference
+    of the opposite-sign step and ``tilt_sign_matters`` is true when it exceeds
+    ``max(3 se / step, 0.5 %)`` while the sign is not confirmed. The four default to
+    NaN / False for a result written before they existed. ``residuals`` are per
+    volume (reference first) in (planes, rows, columns). ``nominal_consistent`` is
+    ``|step - nominal| <= max(k * se, floor * nominal)`` with ``k`` and ``floor`` the
+    arguments of :func:`fit_calibration`.
     """
 
     step_um: float
@@ -805,6 +829,10 @@ class CalibrationFit:
     stage_xy_um: tuple[tuple[float, float], ...]
     geometry: Geometry
     warnings: tuple[str, ...]
+    step_um_no_tilt_correction: float = math.nan
+    step_um_opposite_row_sign: float = math.nan
+    tilt_sign_effect_rel: float = math.nan
+    tilt_sign_matters: bool = False
 
 
 class _Derived(NamedTuple):
@@ -828,7 +856,7 @@ def _derive(m: NDArray[np.float64], geom: Geometry, tilt_fix: bool) -> _Derived:
         step = float(np.linalg.norm(mv) / abs(det))
         if not tilt_fix:
             break
-        mk_c = mk + (geom.pixel_um * geom.cos_theta / step) * mu
+        mk_c = mk + geom.row_sign * (geom.pixel_um * geom.cos_theta / step) * mu
     det = mv[0] * mk_c[1] - mv[1] * mk_c[0]
     if abs(det) < 1e-12:
         raise CalibrationError("the fitted axes are degenerate (zero determinant)")
@@ -908,6 +936,14 @@ def fit_calibration(
     ``nominal_consistent`` is true when ``|step - nominal| <= max(k * se, f *
     nominal)`` with ``k = consistency_sigma`` and ``f = consistency_floor_rel``.
 
+    The tilt correction assumes the sign ``geometry.row_sign``. The fit also derives
+    the step without the correction and with the opposite sign
+    (``step_um_no_tilt_correction``, ``step_um_opposite_row_sign``);
+    ``tilt_sign_matters`` is true when the sign is not confirmed
+    (``geometry.row_sign_confirmed``) and the two signs differ by more than
+    ``max(3 se / step, 0.5 %)``, which comes with a warning naming both
+    candidates.
+
     Raises
     ------
     CalibrationError
@@ -959,6 +995,11 @@ def fit_calibration(
     m = np.array([b[:2] for b in betas])  # rows k, u, v; columns X, Y
 
     d0 = _derive(m, geometry, apply_tilt_correction)
+    # the same step without the tilt correction and with the opposite row sign
+    step_raw = _derive(m, geometry, False).step
+    opposite = dataclasses.replace(geometry, row_sign=-geometry.row_sign)
+    step_opp = _derive(m, opposite, apply_tilt_correction).step
+    sign_effect = abs(step_opp - d0.step) / d0.step
 
     # numerical Jacobian of (step, step_pixel_ref, p_meas) w.r.t. the 6 entries of M
     cov6 = np.zeros((6, 6))
@@ -981,6 +1022,10 @@ def fit_calibration(
     var = np.einsum("ic,cd,id->i", jac, cov6, jac)
     se_step, se_step_pix, se_p = (float(v) for v in np.sqrt(np.maximum(var, 0.0)))
 
+    sign_matters = bool(
+        not geometry.row_sign_confirmed
+        and sign_effect > max(3.0 * se_step / d0.step, 0.005)
+    )
     tol = max(consistency_sigma * se_step, consistency_floor_rel * nominal_step_um)
     consistent = abs(d0.step - nominal_step_um) <= tol
 
@@ -1074,6 +1119,15 @@ def fit_calibration(
             "image plane; the tilt correction was applied "
             f"({'yes' if apply_tilt_correction else 'no'})."
         )
+    if sign_matters:
+        warns.append(
+            "The stage plane is tilted along the scan axis and the result depends "
+            "on a sign that has not been confirmed on this microscope (whether the "
+            "camera rows run the same way as the galvo sweep). The two candidates "
+            f"are {d0.step / float(deg_per_plane):.2f} and "
+            f"{step_opp / float(deg_per_plane):.2f} um/deg. Reduce the tilt (level "
+            "the sample) or confirm the sign."
+        )
     if se_step > se_warn_rel * d0.step:
         warns.append(
             f"The statistical uncertainty of the step is {100 * se_step / d0.step:.1f}"
@@ -1119,6 +1173,10 @@ def fit_calibration(
         stage_xy_um=tuple((float(a), float(b)) for a, b in pos),
         geometry=geometry,
         warnings=tuple(warns),
+        step_um_no_tilt_correction=step_raw,
+        step_um_opposite_row_sign=step_opp,
+        tilt_sign_effect_rel=sign_effect,
+        tilt_sign_matters=sign_matters,
     )
 
 
@@ -1145,31 +1203,65 @@ def _jsonable(obj: Any) -> Any:
     return obj
 
 
+def strict_json(obj: Any) -> Any:
+    """Copy of a JSON-ready structure with every non-finite float replaced by None.
+
+    ``json.dumps(..., allow_nan=False)`` accepts the result: no ``NaN`` or
+    ``Infinity`` token ever reaches a file (they are not JSON; jq, MATLAB and
+    JavaScript cannot read them). Dicts, lists and tuples are walked; numpy
+    scalars and arrays are converted.
+    """
+    if isinstance(obj, dict):
+        return {k: strict_json(v) for k, v in obj.items()}
+    if isinstance(obj, np.ndarray):
+        return strict_json(obj.tolist())
+    if isinstance(obj, tuple | list):
+        return [strict_json(v) for v in obj]
+    if isinstance(obj, np.floating):
+        obj = float(obj)
+    if isinstance(obj, float) and not math.isfinite(obj):
+        return None
+    return obj
+
+
 def to_json_dict(obj: Any) -> dict[str, Any]:
     """Plain dict (floats, ints, strings, lists) of a result dataclass.
 
     Works for :class:`ShiftEstimate`, :class:`CalibrationFit`, :class:`Geometry`
-    and :class:`SingleAxisEstimate`; ``json.dumps`` accepts the result (NaN is
-    written as ``NaN``, which Python's ``json`` reads back).
+    and :class:`SingleAxisEstimate`; ``json.dumps(..., allow_nan=False)`` accepts
+    the result: NaN and infinities are written as ``None`` (``null``), and
+    :func:`from_json_dict` reads them back as NaN.
     """
-    d = _jsonable(obj)
+    d = strict_json(_jsonable(obj))
     if not isinstance(d, dict):
         raise TypeError(f"cannot convert {type(obj).__name__} to a JSON dict")
     return d
 
 
 def _tuplify(v: Any) -> Any:
+    """Lists to tuples; ``None`` (a written NaN) back to NaN."""
     if isinstance(v, list):
         return tuple(_tuplify(x) for x in v)
+    if v is None:
+        return math.nan
     return v
 
 
 def from_json_dict(cls: type, data: dict[str, Any]) -> Any:
-    """Rebuild a result dataclass written by :func:`to_json_dict`."""
+    """Rebuild a result dataclass written by :func:`to_json_dict`.
+
+    A field absent from ``data`` takes the dataclass default (a file written before
+    the field existed still loads); ``null`` reads back as NaN.
+    """
     if not dataclasses.is_dataclass(cls):
         raise TypeError(f"{cls!r} is not a dataclass")
     kwargs: dict[str, Any] = {}
     for f in dataclasses.fields(cls):
+        if f.name not in data and (
+            f.default is not dataclasses.MISSING
+            or f.default_factory is not dataclasses.MISSING
+        ):
+            continue
         v = data[f.name]
         if f.name == "geometry":
             v = Geometry(**v)

@@ -24,10 +24,13 @@ says what is missing. Pure numpy and stdlib: no Qt, no pymmcore.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
+import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -39,12 +42,12 @@ from pymmcore_gui.galvo_calibration.analysis import (
     estimate_shift,
     find_beads,
     fit_calibration,
+    strict_json,
     to_json_dict,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
-    from datetime import datetime
+    from collections.abc import Callable, Mapping, Sequence
 
 __all__ = [
     "ACCEPTED_FILE",
@@ -60,8 +63,10 @@ __all__ = [
     "analyze_projections",
     "analyze_run_folder",
     "deg_per_plane_of",
+    "last_volume_time",
     "load_run",
     "new_run_dir",
+    "parse_time",
     "projection_file_name",
     "read_json",
     "result_json",
@@ -75,6 +80,12 @@ RUN_FILE = "run.json"
 RESULT_FILE = "result.json"
 ACCEPTED_FILE = "accepted.json"
 PART_SUFFIX = ".part"
+#: Attempts at the final rename of an atomic write, and the pause between them
+#: (on Windows a virus scanner or an editor can hold the destination briefly).
+REPLACE_ATTEMPTS = 5
+REPLACE_DELAY_S = 0.1
+
+logger = logging.getLogger(__name__)
 
 #: Fewest volumes a fit can use (reference and two moves).
 MIN_VOLUMES = 3
@@ -117,20 +128,90 @@ def new_run_dir(out_dir: str | Path, when: datetime) -> Path:
     raise FileExistsError(f"no free run folder name for {stem} in {base}")
 
 
-def write_json_atomic(path: str | Path, data: Mapping[str, Any]) -> None:
+def write_json_atomic(
+    path: str | Path,
+    data: Mapping[str, Any],
+    *,
+    attempts: int = REPLACE_ATTEMPTS,
+    delay_s: float = REPLACE_DELAY_S,
+    sleep: Callable[[float], None] = time.sleep,
+) -> None:
     """Write ``data`` as JSON to ``path`` through ``<path>.part`` and a rename.
 
     A reader sees either the previous file or the new one, never a torn file.
-    NaN is written as ``NaN`` (Python's ``json`` reads it back).
+    The output is strict JSON: NaN and infinities are written as ``null``
+    (:func:`~.analysis.strict_json`), never as ``NaN`` / ``Infinity`` tokens.
+    The final rename is tried up to ``attempts`` times with ``delay_s`` between
+    them when the operating system refuses it (:class:`OSError`, e.g. a locked
+    destination on Windows); after the last failure the ``.part`` file is removed
+    and the error is raised.
     """
     path = Path(path)
     part = path.with_name(path.name + PART_SUFFIX)
-    text = json.dumps(data, indent=2)
-    with open(part, "w", encoding="utf-8") as f:
-        f.write(text)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(part, path)
+    text = json.dumps(strict_json(data), indent=2, allow_nan=False)
+    try:
+        with open(part, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(1, max(1, attempts) + 1):
+            try:
+                os.replace(part, path)
+                return
+            except OSError as e:
+                if attempt >= max(1, attempts):
+                    raise
+                logger.debug("Replacing %s failed (%r); retrying", path, e)
+                sleep(delay_s)
+    except BaseException:
+        try:
+            part.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def parse_time(text: object) -> datetime | None:
+    """An ISO 8601 timestamp, or None if it is empty or not one. Never raises.
+
+    A trailing ``Z`` and a date alone are accepted. The timezone written is kept;
+    the result is naive when none was written.
+    """
+    if not isinstance(text, str):
+        return None
+    value = text.strip()
+    if not value:
+        return None
+    if value[-1] in "zZ":
+        value = value[:-1] + "+00:00"
+    try:
+        return datetime.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def _iso_local(text: str) -> str:
+    """``text`` as ISO 8601 with a timezone (naive taken as local), "" if unreadable."""
+    when = parse_time(text)
+    if when is None:
+        return ""
+    if when.tzinfo is None:
+        when = when.astimezone()
+    return when.isoformat(timespec="seconds")
+
+
+def last_volume_time(volumes: Sequence[VolumeEntry], camera: str = "") -> str:
+    """Time of the last volume that has data for ``camera`` (any if ``""``).
+
+    ISO 8601 with a timezone, ``""`` if no such volume has a readable time.
+    """
+    for vol in sorted(volumes, key=lambda v: v.index, reverse=True):
+        if camera and camera not in vol.files:
+            continue
+        got = _iso_local(vol.time)
+        if got:
+            return got
+    return ""
 
 
 def read_json(path: str | Path) -> dict[str, Any]:
@@ -348,14 +429,14 @@ def _fit_camera(
 def result_json(
     outcome: AnalysisOutcome, *, status: str, error: str = ""
 ) -> dict[str, Any]:
-    """The ``result.json`` content of ``outcome``."""
+    """The ``result.json`` content of ``outcome`` (strict JSON: no NaN)."""
     per_camera: dict[str, Any] = {}
     for cam, got in outcome.per_camera.items():
         if isinstance(got, CalibrationFit):
             per_camera[cam] = {"fit": to_json_dict(got)}
         else:
             per_camera[cam] = {"error": got}
-    return {
+    out: dict[str, Any] = {
         "format": RUN_FORMAT + "-result",
         "format_version": FORMAT_VERSION,
         "status": status,
@@ -368,6 +449,8 @@ def result_json(
         "fit": None if outcome.fit is None else to_json_dict(outcome.fit),
         "per_camera": per_camera,
     }
+    strict: dict[str, Any] = strict_json(out)
+    return strict
 
 
 # --------------------------------------------------------------------------- #
@@ -438,6 +521,8 @@ class RunAnalysis:
     lacks against its plan (volumes not measured, files absent, no result or
     restore report); ``run_status`` is the status stored in ``run.json``.
     ``reference_beads`` and ``matched_beads`` are as in :class:`AnalysisOutcome`.
+    ``measured_at`` is the time of the last volume used by the chosen camera (ISO
+    8601 with the timezone, ``""`` if unknown): pass it as ``when`` when accepting.
     """
 
     run_dir: Path
@@ -455,6 +540,7 @@ class RunAnalysis:
     warnings: list[str] = field(default_factory=list)
     reference_beads: dict[str, int] = field(default_factory=dict)
     matched_beads: dict[str, list[int]] = field(default_factory=dict)
+    measured_at: str = ""
 
 
 def deg_per_plane_of(galvo_record: Mapping[str, Any]) -> float:
@@ -525,6 +611,7 @@ def analyze_run_folder(
 
     cameras = sorted({c for v in stored.volumes for c in v.files})
     projections: dict[str, list[VolumeProjections | None]] = {c: [] for c in cameras}
+    unreadable: set[tuple[int, str]] = set()
     for vol in stored.volumes:
         for cam in cameras:
             name = vol.files.get(cam)
@@ -533,6 +620,7 @@ def analyze_run_folder(
                 try:
                     proj = VolumeProjections.load(run_dir / name)
                 except Exception as e:
+                    unreadable.add((vol.index, cam))
                     out.missing.append(
                         f"Volume {vol.index} of {cam}: {name} unreadable ({e})."
                     )
@@ -555,6 +643,10 @@ def analyze_run_folder(
     out.status = "completed" if outcome.fit is not None else "failed"
     if outcome.fit is not None:
         out.warnings.extend(outcome.fit.warnings)
+        out.measured_at = last_volume_time(
+            [v for v in stored.volumes if (v.index, outcome.camera) not in unreadable],
+            outcome.camera,
+        )
     return out
 
 

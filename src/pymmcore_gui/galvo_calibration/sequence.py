@@ -19,6 +19,7 @@ Nothing here writes Settings.
 
 from __future__ import annotations
 
+import importlib
 import logging
 import math
 import threading
@@ -61,6 +62,7 @@ __all__ = [
     "Progress",
     "RestoreStep",
     "check_ready",
+    "opm_mode_problem",
 ]
 
 logger = logging.getLogger(__name__)
@@ -80,6 +82,15 @@ STAGE_MISS_FRACTION = 0.10
 RESTORE_TOLERANCE_UM = 1.0
 #: Galvo position tolerance of the restore (deg), as in ``galvo_position``.
 GALVO_TOLERANCE_DEG = 0.01
+#: Step name and sentence of a restore that ran while someone else's acquisition
+#: was running.
+FOREIGN_STEP = "foreign_acquisition"
+FOREIGN_SENTENCE = (
+    "another acquisition was running while the calibration put the rig back: "
+    "lasers were switched off and the stage and galvo were moved under it; "
+    "discard that acquisition"
+)
+EPI_MODE_MESSAGE = "EPI mode is active; switch to OPM first."
 
 
 def _now() -> datetime:
@@ -208,6 +219,43 @@ def _positive(value: float) -> bool:
         return False
 
 
+def opm_mode_problem() -> str | None:
+    """A sentence if the scope is in EPI mode, else None.
+
+    Reads the mode of ``pymmcore_gui.epi._mode`` (``current_mode()`` against
+    ``ScopeMode.EPI``) when that module exists. None when it cannot be imported
+    (a build without the EPI mode: always the light-sheet engine) and, with a
+    debug log, when it fails in any other way.
+    """
+    try:
+        mode = importlib.import_module("pymmcore_gui.epi._mode")
+    except ImportError:
+        return None
+    except Exception as e:
+        logger.debug("Could not import the EPI mode module: %r", e)
+        return None
+    try:
+        if mode.current_mode() is mode.ScopeMode.EPI:
+            return EPI_MODE_MESSAGE
+    except Exception as e:
+        logger.debug("Could not read the scope mode: %r", e)
+    return None
+
+
+def _engine_problem(mmc: CMMCorePlus) -> str | None:
+    """A sentence if the engine now installed is not the light-sheet engine.
+
+    The engine is read from ``mmc.mda.engine`` on every call: switching the scope
+    mode installs a new engine object.
+    """
+    if isinstance(mmc.mda.engine, ASISPIMEngine):
+        return None
+    return (
+        "The acquisition engine is not the light-sheet engine (the ASI SPIM engine): "
+        "the rig configuration is not loaded or the OPM mode is not active."
+    )
+
+
 def _hw_for(mmc: CMMCorePlus, hw: HardwareConstants | None) -> HardwareConstants:
     if hw is not None:
         return hw
@@ -222,8 +270,9 @@ def check_ready(
 ) -> list[str]:
     """Problems that forbid starting ``plan`` now (empty if none).
 
-    Only reads: the plan, whether an MDA runs, the engine type, the XY stage,
-    the laser preset and the galvo device. Changes no hardware state.
+    Only reads: the plan, whether an MDA runs, the scope mode, the engine type,
+    the XY stage, the laser preset and the galvo device. Changes no hardware
+    state.
     """
     problems = list(plan.validate())
 
@@ -239,13 +288,11 @@ def check_ready(
         "whether an acquisition runs",
         lambda: "An acquisition is running." if mmc.mda.is_running() else None,
     )
-    check(
-        "the acquisition engine",
-        lambda: None
-        if isinstance(mmc.mda.engine, ASISPIMEngine)
-        else "The acquisition engine is not the ASI SPIM engine (load the rig "
-        "configuration first).",
-    )
+    mode_problem = opm_mode_problem()
+    if mode_problem:
+        problems.append(mode_problem)  # the engine is the EPI one then: say why
+    else:
+        check("the acquisition engine", lambda: _engine_problem(mmc))
     check(
         "the XY stage",
         lambda: None if mmc.getXYStageDevice() else "No XY stage is loaded.",
@@ -300,7 +347,9 @@ class CalibrationRun:
     ``"failed"`` (``error`` says why). ``fit`` is the chosen camera's fit;
     ``per_camera`` maps every camera to its fit or the reason it failed.
     ``restore`` lists every restore step in order; ``restored_ok`` is True only
-    if all of them worked. ``reference_beads`` and ``matched_beads`` are the
+    if all of them worked. ``measured_at`` is the time of the last volume used
+    (ISO 8601 with the timezone, ``""`` until a fit exists): pass it as ``when``
+    when accepting. ``reference_beads`` and ``matched_beads`` are the
     bead counts of :class:`~.storage.AnalysisOutcome`.
     """
 
@@ -320,6 +369,7 @@ class CalibrationRun:
     warnings: list[str] = field(default_factory=list)
     reference_beads: dict[str, int] = field(default_factory=dict)
     matched_beads: dict[str, list[int]] = field(default_factory=dict)
+    measured_at: str = ""
 
 
 @dataclass
@@ -564,6 +614,17 @@ class CalibrationSequence:
         if self._cancel.is_set():
             raise _Cancelled(f"Cancelled {where}.")
 
+    def _check_scope(self, where: str) -> None:
+        """Fail if the scope was switched to EPI or lost its light-sheet engine.
+
+        Checked before every stage move and every volume: the mode can be
+        switched between two volumes, and the switch installs a new engine.
+        """
+        problem = opm_mode_problem() or _engine_problem(self._mmc)
+        if problem:
+            logger.warning("Calibration stopped %s: %s", where, problem)
+            raise _Failure(problem)
+
     def _remember(self, state: _StartState, result: CalibrationRun) -> None:
         """Read the start state; every value that cannot be read stays None."""
         mmc = self._mmc
@@ -609,6 +670,7 @@ class CalibrationSequence:
         previous = (x0, y0)
         for i, (dx, dy) in enumerate(offsets):
             self._check_cancel(f"before volume {i + 1} of {total}")
+            self._check_scope(f"before volume {i + 1} of {total}")
             target = (x0 + dx, y0 + dy)
             if i == 0:
                 readback = (x0, y0)
@@ -618,6 +680,7 @@ class CalibrationSequence:
                 )
                 readback = self._move(target, previous, (dx, dy))
             previous = readback
+            self._check_scope(f"before volume {i + 1} of {total}")
             self._progress(f"Volume {i + 1} of {total}", i, total)
             entry, vol_proj = self._volume(i, (dx, dy), target, readback, result)
             for cam, proj in vol_proj.items():
@@ -626,7 +689,14 @@ class CalibrationSequence:
                 for cam, proj in vol_proj.items():
                     proj.save(result.run_dir / entry.files[cam])
             result.volumes.append(entry)
-            self._save_run(result, state)
+            try:
+                self._save_run(result, state)
+            except Exception as e:  # a locked run.json must not end the measurement
+                logger.warning("Could not update run.json after volume %d: %r", i, e)
+                result.warnings.append(
+                    f"Could not update run.json after volume {i + 1} ({e}); the "
+                    "measurement continues and run.json is rewritten at the end."
+                )
         self._progress("All volumes taken; analysing", total, total)
         return projections
 
@@ -704,6 +774,12 @@ class CalibrationSequence:
         try:
             thread = mmc.run_mda(seq, output=collector)
         except Exception as e:
+            if self._foreign_running():
+                raise _Failure(
+                    f"Could not start {label}: another acquisition is running "
+                    "(it was not started by the calibration), so the calibration "
+                    "stops. Do not start an acquisition while a calibration runs."
+                ) from e
             raise _Failure(f"Could not start {label}: {e}") from e
         self._thread = thread
         timed_out = self._wait(thread)
@@ -827,6 +903,9 @@ class CalibrationSequence:
         result.matched_beads = dict(outcome.matched_beads)
         if outcome.fit is not None:
             result.status = "completed"
+            result.measured_at = storage.last_volume_time(
+                result.volumes, outcome.camera
+            )
             result.warnings.extend(outcome.fit.warnings)
         else:
             result.status = "failed"
@@ -852,13 +931,26 @@ class CalibrationSequence:
             steps.append(RestoreStep(name, ok, detail))
 
         step("acquisition", self._restore_mda)
+        foreign = self._foreign_running()
         step("lasers_off", self._restore_lasers)
         step("stage", lambda: self._restore_stage(state))
         step("galvo_offset", lambda: self._restore_galvo_offset(state))
         step("galvo_position", lambda: self._restore_galvo_position(state))
         step("laser_preset", lambda: self._restore_preset(state))
         step("autoshutter", lambda: self._restore_autoshutter(state))
+        if foreign or self._foreign_running():
+            logger.warning("Calibration restore ran under another acquisition")
+            steps.append(RestoreStep(FOREIGN_STEP, False, FOREIGN_SENTENCE))
         return steps
+
+    def _foreign_running(self) -> bool:
+        """True if an MDA runs that is not this sequence's own volume."""
+        try:
+            running = bool(self._mmc.mda.is_running())
+        except Exception:
+            return False
+        thread = self._thread
+        return running and (thread is None or not thread.is_alive())
 
     def _restore_mda(self) -> tuple[bool, str]:
         thread = self._thread

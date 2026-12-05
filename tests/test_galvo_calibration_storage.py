@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+from datetime import datetime, timezone
 from functools import cache
 from typing import TYPE_CHECKING, Any
 
@@ -114,7 +116,7 @@ def test_atomic_write_replaces_and_leaves_no_part(tmp_path: Path) -> None:
     assert sorted(p.name for p in tmp_path.iterdir()) == ["run.json"]
     data = storage.read_json(path)
     assert data["a"] == 2
-    assert math.isnan(data["nan"])
+    assert data["nan"] is None  # strict JSON: a non-finite number is null
 
 
 def test_atomic_write_failure_keeps_the_previous_file(tmp_path: Path) -> None:
@@ -126,9 +128,75 @@ def test_atomic_write_failure_keeps_the_previous_file(tmp_path: Path) -> None:
     assert sorted(p.name for p in tmp_path.iterdir()) == ["run.json"]
 
 
-def test_names_are_filename_safe_and_folders_unique(tmp_path: Path) -> None:
-    from datetime import datetime, timezone
+def _no_constant(name: str) -> None:
+    raise AssertionError(f"non-JSON token {name} in a file")
 
+
+def test_written_json_never_holds_nan_or_infinity_tokens(tmp_path: Path) -> None:
+    path = tmp_path / "x.json"
+    storage.write_json_atomic(
+        path,
+        {
+            "a": float("nan"),
+            "b": [float("inf"), -float("inf"), 1.5],
+            "c": {"d": (float("nan"), 2)},
+            "e": np.float64("nan"),
+        },
+    )
+    text = path.read_text()
+    assert "NaN" not in text and "Infinity" not in text
+    data = json.loads(text, parse_constant=_no_constant)
+    assert data == {"a": None, "b": [None, None, 1.5], "c": {"d": [None, 2]}, "e": None}
+
+
+class _ReplaceFails:
+    """``os.replace`` that raises ``PermissionError`` for the first ``n`` calls."""
+
+    def __init__(self, n: float) -> None:
+        self.n = n
+        self.calls = 0
+        self.real = os.replace
+
+    def __call__(self, src: Any, dst: Any) -> None:
+        self.calls += 1
+        if self.calls <= self.n:
+            raise PermissionError(13, "the file is in use", str(dst))
+        self.real(src, dst)
+
+
+def test_atomic_write_retries_a_locked_destination(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "run.json"
+    storage.write_json_atomic(path, {"a": 1})
+    flaky = _ReplaceFails(2)
+    monkeypatch.setattr(os, "replace", flaky)
+    pauses: list[float] = []
+    storage.write_json_atomic(path, {"a": 2}, sleep=pauses.append)
+    assert flaky.calls == 3  # failed twice, then worked
+    assert len(pauses) == 2 and all(0 < p < 5 for p in pauses)
+    assert storage.read_json(path) == {"a": 2}
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["run.json"]
+
+
+def test_atomic_write_gives_up_and_cleans_up(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "run.json"
+    storage.write_json_atomic(path, {"a": 1})
+    always = _ReplaceFails(math.inf)
+    monkeypatch.setattr(os, "replace", always)
+    pauses: list[float] = []
+    with pytest.raises(PermissionError):
+        storage.write_json_atomic(path, {"a": 2}, sleep=pauses.append)
+    assert always.calls == storage.REPLACE_ATTEMPTS == 5
+    assert len(pauses) == 4  # no pause after the last attempt
+    monkeypatch.undo()
+    assert storage.read_json(path) == {"a": 1}  # the old file is intact
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["run.json"]  # no .part
+
+
+def test_names_are_filename_safe_and_folders_unique(tmp_path: Path) -> None:
     assert storage.safe_label("Camera 1/A:B") == "Camera_1_A_B"
     assert storage.projection_file_name(3, "Cam-1.x") == "vol_03_Cam-1.x.npz"
     when = datetime(2026, 12, 4, 9, 8, 7, tzinfo=timezone.utc)
@@ -155,6 +223,33 @@ def test_volume_entry_json_round_trip() -> None:
         storage.VolumeEntry.from_json({"index": 1})
 
 
+def test_parse_time_and_last_volume_time() -> None:
+    assert storage.parse_time("2026-12-04T10:00:00+01:00") is not None
+    assert storage.parse_time("2026-12-04T10:00:00Z") is not None
+    assert storage.parse_time("2026-12-04") is not None
+    for bad in ("", "   ", "next year", None, 5):
+        assert storage.parse_time(bad) is None
+    vols = [
+        storage.VolumeEntry(i, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), {"c": "f"}, {}, t)
+        for i, t in enumerate(["2026-12-04T10:00:00+00:00", "2026-12-04T10:05:00Z", ""])
+    ]
+    got = storage.last_volume_time(
+        vols, "c"
+    )  # the last one has no time: the one before
+    assert got and datetime.fromisoformat(got).tzinfo is not None
+    assert datetime.fromisoformat(got) == datetime(
+        2026, 12, 4, 10, 5, tzinfo=timezone.utc
+    )
+    assert storage.last_volume_time(vols, "other") == ""
+    assert storage.last_volume_time([], "") == ""
+    naive = [
+        storage.VolumeEntry(
+            0, (0.0, 0.0), (0.0, 0.0), (0.0, 0.0), {}, {}, "2026-12-04T10:00:00"
+        )
+    ]
+    assert datetime.fromisoformat(storage.last_volume_time(naive)).tzinfo is not None
+
+
 def test_result_json_round_trips_the_fit(tmp_path: Path) -> None:
     run_dir = _write_folder(tmp_path / "run")
     res = storage.analyze_run_folder(run_dir)
@@ -167,6 +262,7 @@ def test_result_json_round_trips_the_fit(tmp_path: Path) -> None:
     assert again.step_um == res.fit.step_um
     assert again.warnings == res.fit.warnings
     assert data["camera"] == "Camera 1/A"
+    json.dumps(storage.result_json(outcome, status="completed"), allow_nan=False)
 
 
 def test_bead_counts_reach_the_analysis_and_result_json(tmp_path: Path) -> None:
@@ -227,6 +323,7 @@ def test_complete_folder_reanalyses_to_the_true_step(tmp_path: Path) -> None:
     assert res.status == "completed", res.error
     assert res.fit is not None
     assert res.fit.step_um == pytest.approx(TRUE_STEP, rel=0.005)
+    assert res.measured_at == "2026-12-04T10:00:00+00:00"  # the last volume's time
     assert res.deg_per_plane == pytest.approx(AMPLITUDE_DEG / (N_PLANES - 1))
     assert res.fit.slope_um_per_deg == pytest.approx(
         TRUE_STEP / res.deg_per_plane, rel=0.005
@@ -251,6 +348,27 @@ def test_incomplete_folder_is_reanalysed_and_says_what_is_missing(
     assert "never finished" in text
     assert "no result.json" in text
     assert "no restore report" in text
+
+
+def test_measured_at_is_the_time_of_the_last_volume_used(tmp_path: Path) -> None:
+    run_dir = _write_folder(tmp_path / "run")
+    run = storage.read_json(run_dir / "run.json")
+    for i, vol in enumerate(run["volumes"]):
+        vol["time"] = f"2026-12-04T10:0{i}:00+00:00"
+    storage.write_json_atomic(run_dir / "run.json", run)
+    res = storage.analyze_run_folder(run_dir)
+    assert res.measured_at == "2026-12-04T10:05:00+00:00"
+    # the last volume's file is lost: the last volume that was used counts
+    (run_dir / storage.projection_file_name(5, "Camera 1/A")).unlink()
+    res = storage.analyze_run_folder(run_dir)
+    assert res.fit is not None and res.fit.n_volumes == len(OFFSETS) - 1
+    assert res.measured_at == "2026-12-04T10:04:00+00:00"
+    # a folder without times, or a failed analysis, has none
+    for vol in run["volumes"]:
+        vol["time"] = ""
+    storage.write_json_atomic(run_dir / "run.json", run)
+    assert storage.analyze_run_folder(run_dir).measured_at == ""
+    assert storage.analyze_run_folder(tmp_path / "nothing").measured_at == ""
 
 
 def test_folder_with_a_lost_file_uses_the_rest(tmp_path: Path) -> None:
@@ -331,3 +449,20 @@ def test_cli_prints_text_and_json(
     empty.mkdir()
     assert main([str(empty)]) == 1
     assert "No calibration" in capsys.readouterr().out
+
+
+def test_cli_json_is_strict(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    # four volumes: no repeated position, so the drift check has no value (NaN)
+    run_dir = _write_folder(tmp_path / "run", 4, status="running", result=False)
+    assert main([str(run_dir), "--json"]) == 0
+    text = capsys.readouterr().out
+    assert "NaN" not in text and "Infinity" not in text
+    data = json.loads(text, parse_constant=_no_constant)
+    assert data["fit"]["repeat_position_disagreement"] is None
+    assert data["measured_at"]
+    # the failed analysis of an empty folder is strict JSON too
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    assert main([str(empty), "--json"]) == 1
+    failed = json.loads(capsys.readouterr().out, parse_constant=_no_constant)
+    assert failed["fit"] is None and failed["deg_per_plane"] is None

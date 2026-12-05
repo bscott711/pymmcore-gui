@@ -29,6 +29,7 @@ from pymmcore_gui.galvo_calibration.analysis import (
     fit_calibration,
     from_json_dict,
     reduce_volume,
+    strict_json,
     to_json_dict,
 )
 from pymmcore_gui.galvo_calibration.synthetic import (
@@ -72,6 +73,8 @@ def _experiment(
     scale: float = 1.0,
     n_beads: int = 40,
     seed: int = 1,
+    row_sign: int = 1,
+    tilt_azimuth: float = 30.0,
 ) -> tuple[NDArray[np.float64], tuple[ShiftEstimate, ...]]:
     """Render, reduce and measure one experiment (cached: the data are read-only)."""
     rng = np.random.default_rng(seed)
@@ -84,6 +87,7 @@ def _experiment(
         rng=rng,
         kind=kind,
         coverslip_tilt_deg=coverslip_tilt,
+        row_sign=row_sign,
     )
     pos, projs = simulate_run(
         field,
@@ -96,7 +100,9 @@ def _experiment(
         phi_deg=phi,
         mirror=mirror,
         tilt_deg=tilt,
+        tilt_azimuth_deg=tilt_azimuth,
         stage_scale=scale,
+        row_sign=row_sign,
     )
     shifts = tuple(estimate_shift(projs[0], p) for p in projs[1:])
     return pos, shifts
@@ -125,6 +131,7 @@ def _model_shifts(
     mirror: bool = False,
     tilt: float = 0.0,
     offsets: dict[int, tuple[float, float, float]] | None = None,
+    row_sign: int = 1,
 ) -> list[ShiftEstimate]:
     """Exact bead shifts from the geometry (no rendering), for algebra tests."""
     pos = np.asarray(positions, dtype=float)
@@ -135,7 +142,7 @@ def _model_shifts(
         )
         dv = d[0] / GEOM.pixel_um
         du = d[2] / (GEOM.pixel_um * GEOM.sin_theta)
-        dk = (d[1] - du * GEOM.pixel_um * GEOM.cos_theta) / step
+        dk = (d[1] - row_sign * du * GEOM.pixel_um * GEOM.cos_theta) / step
         if offsets and i in offsets:
             dk, du, dv = (a + b for a, b in zip((dk, du, dv), offsets[i], strict=True))
         out.append(
@@ -229,6 +236,97 @@ def test_tilted_stage_plane_needs_the_tilt_correction() -> None:
     raw = _fit(exp, apply_tilt_correction=False)
     assert abs(raw.step_um - 0.455) / 0.455 > 0.005  # without it the step is off
     assert not raw.tilt_correction_applied
+
+
+# --------------------------------------------------------------------------- #
+# the sign of the tilt correction (camera rows against the galvo sweep)
+# --------------------------------------------------------------------------- #
+
+TRUTH = 0.455
+
+
+def _rel(step: float) -> float:
+    return step / TRUTH - 1.0
+
+
+def test_tilt_sign_wrong_assumption_is_flagged_and_both_candidates_reported() -> None:
+    # rows run against the sweep, the stage plane is tilted 1 deg along the scan
+    exp = _experiment(row_sign=-1, tilt=1.0, tilt_azimuth=90.0, phi=0.0)
+    wrong = _fit(exp, geometry=Geometry(row_sign=1))
+    assert abs(_rel(wrong.step_um)) == pytest.approx(0.02, abs=0.006)  # about 2 %
+    assert wrong.tilt_sign_matters
+    assert wrong.tilt_sign_effect_rel == pytest.approx(0.02, abs=0.006)
+    # the other candidate is the right answer
+    assert abs(_rel(wrong.step_um_opposite_row_sign)) < 0.002
+    # the uncorrected step sits in between
+    assert abs(_rel(wrong.step_um_no_tilt_correction)) < abs(_rel(wrong.step_um))
+    text = " ".join(wrong.warnings)
+    assert "has not been confirmed" in text
+    assert "reduce the tilt" in text.lower()
+    cands = (
+        wrong.slope_um_per_deg,
+        wrong.step_um_opposite_row_sign / wrong.deg_per_plane,
+    )
+    for slope in cands:
+        assert f"{slope:.2f}" in text
+    assert "um/deg" in text
+
+
+def test_tilt_sign_right_assumption_is_right_but_still_flagged_until_confirmed() -> (
+    None
+):
+    exp = _experiment(row_sign=-1, tilt=1.0, tilt_azimuth=90.0, phi=0.0)
+    right = _fit(exp, geometry=Geometry(row_sign=-1))
+    assert abs(_rel(right.step_um)) < 0.002
+    assert right.tilt_sign_matters  # nobody has said the sign is the right one
+    assert abs(_rel(right.step_um_opposite_row_sign)) == pytest.approx(0.02, abs=0.006)
+    confirmed = _fit(exp, geometry=Geometry(row_sign=-1, row_sign_confirmed=True))
+    assert abs(_rel(confirmed.step_um)) < 0.002
+    assert not confirmed.tilt_sign_matters
+    assert not any("confirmed" in w for w in confirmed.warnings)
+    assert confirmed.step_um_opposite_row_sign == right.step_um_opposite_row_sign
+
+
+@pytest.mark.parametrize("row_sign", [1, -1])
+def test_tilt_sign_does_not_matter_without_a_tilt(row_sign: int) -> None:
+    exp = _experiment(row_sign=-1, tilt=0.0, tilt_azimuth=90.0, phi=0.0)
+    fit = _fit(exp, geometry=Geometry(row_sign=row_sign))
+    assert not fit.tilt_sign_matters
+    assert fit.tilt_sign_effect_rel < 0.005
+    assert abs(_rel(fit.step_um)) < 0.002
+    assert not any("confirmed" in w for w in fit.warnings)
+
+
+def test_tilt_sign_flag_threshold_follows_the_uncertainty() -> None:
+    # a tilt so small that the two signs differ by less than half a percent
+    pos = np.asarray(POSITIONS, dtype=float)
+    shifts = _model_shifts(pos, TRUTH, tilt=0.2, row_sign=-1)
+    fit = fit_calibration(pos, shifts, deg_per_plane=DEG_PER_PLANE, nominal_step_um=0.5)
+    assert fit.tilt_sign_effect_rel < 0.005
+    assert not fit.tilt_sign_matters
+    big = _model_shifts(pos, TRUTH, tilt=1.0, row_sign=-1)
+    assert fit_calibration(
+        pos, big, deg_per_plane=DEG_PER_PLANE, nominal_step_um=0.5
+    ).tilt_sign_matters
+
+
+def test_geometry_row_sign_is_plus_or_minus_one() -> None:
+    assert Geometry().row_sign == 1
+    assert not Geometry().row_sign_confirmed
+    assert Geometry(row_sign=-1).row_sign == -1
+    for bad in (0, 2, -2):
+        with pytest.raises(ValueError, match="row_sign"):
+            Geometry(row_sign=bad)
+
+
+def test_single_axis_fallback_uses_the_row_sign() -> None:
+    _, shifts = _experiment(row_sign=-1, tilt=1.5, tilt_azimuth=0.0, phi=25.0)
+    right = estimate_step_single_axis(
+        10.0, shifts[0], nominal_step_um=0.5, geometry=Geometry(row_sign=-1)
+    )
+    assert right.step_um == pytest.approx(TRUTH, rel=0.01)
+    wrong = estimate_step_single_axis(10.0, shifts[0], nominal_step_um=0.5)
+    assert abs(_rel(wrong.step_um)) > 0.03
 
 
 @pytest.mark.parametrize(
@@ -561,6 +659,61 @@ def test_json_round_trip() -> None:
         pos, s_back, deg_per_plane=DEG_PER_PLANE, nominal_step_um=0.5
     )
     assert again == fit
+
+
+def test_json_is_strict_and_reads_back_nan() -> None:
+    pos, shifts = _experiment()
+    fit = _fit((pos, shifts), geometry=Geometry(row_sign=-1))
+    # three volumes only: reduced chi2 and the drift check have no value
+    few = fit_calibration(
+        pos[[0, 1, 3]],
+        (shifts[0], shifts[2]),
+        deg_per_plane=DEG_PER_PLANE,
+        nominal_step_um=0.5,
+    )
+    assert any(math.isnan(v) for v in few.reduced_chi2)
+    for f in (fit, few):
+        text = json.dumps(to_json_dict(f), allow_nan=False)
+        assert "NaN" not in text and "Infinity" not in text
+        back = from_json_dict(CalibrationFit, json.loads(text))
+        assert back.geometry.row_sign == f.geometry.row_sign
+        assert back.step_um == f.step_um
+        assert all(
+            (a == b) or (math.isnan(a) and math.isnan(b))
+            for a, b in zip(back.reduced_chi2, f.reduced_chi2, strict=True)
+        )
+    assert math.isnan(from_json_dict(CalibrationFit, json.loads(text)).reduced_chi2[0])
+    assert strict_json({"a": float("inf"), "b": [float("nan"), 1.0], "c": (2,)}) == {
+        "a": None,
+        "b": [None, 1.0],
+        "c": [2],
+    }
+
+
+def test_a_fit_written_before_the_tilt_sign_fields_still_loads() -> None:
+    pos, shifts = _experiment()
+    fit = _fit((pos, shifts))
+    old = to_json_dict(fit)
+    for key in (
+        "step_um_no_tilt_correction",
+        "step_um_opposite_row_sign",
+        "tilt_sign_effect_rel",
+        "tilt_sign_matters",
+    ):
+        del old[key]
+    del old["geometry"]["row_sign"]
+    del old["geometry"]["row_sign_confirmed"]
+    back = from_json_dict(CalibrationFit, old)
+    assert math.isnan(back.step_um_no_tilt_correction)
+    assert math.isnan(back.step_um_opposite_row_sign)
+    assert math.isnan(back.tilt_sign_effect_rel)
+    assert back.tilt_sign_matters is False
+    assert back.geometry == Geometry()
+    assert back.step_um == fit.step_um
+    # a record missing a required field is still an error
+    del old["step_um"]
+    with pytest.raises(KeyError):
+        from_json_dict(CalibrationFit, old)
 
 
 def test_module_has_no_qt_or_scipy_dependency() -> None:

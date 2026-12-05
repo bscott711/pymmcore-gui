@@ -9,6 +9,15 @@ a damaged settings file drops it. When the settings file is really written (not
 under tests or ``MMGUI_NO_SETTINGS``), the file is re-read after the save to
 confirm the record is there.
 
+Before anything is stored, :func:`accept_blockers` lists the reasons that forbid
+accepting a result (a tilt sign that is not confirmed, a slope that is not
+plausible, a run that did not complete); the panel shows them and :func:`accept`
+refuses while any is left. :func:`read_accepted` reads and checks an
+``accepted.json`` (``restore_from_file`` stores nothing it reports a problem
+with). The ``measured_at`` of an accepted record is the time of the last volume
+used (``when``; the panel passes it from the run, see :func:`parse_when`), not the
+time of the click.
+
 No Qt. Nothing here raises: every outcome is an :class:`AcceptOutcome`. The
 caller (the panel) refuses while an acquisition runs if it does not pass the
 core, and refreshes every galvo control after a change.
@@ -18,13 +27,16 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import time
 import warnings
-from dataclasses import dataclass
-from datetime import datetime
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+
+from pydantic import ValidationError
 
 import pymmcore_gui
 from pymmcore_gui import _settings
@@ -33,6 +45,7 @@ from pymmcore_gui._settings import (
     NOMINAL_SLICE_SLOPE_UM_PER_DEG,
     SLICE_SLOPE_PLAUSIBLE_FACTOR,
     SliceCalibrationV1,
+    plausible_slice_slope,
 )
 from pymmcore_gui.asi_z_stack.slice_calibration import (
     effective_slope,
@@ -44,6 +57,8 @@ from pymmcore_gui.asi_z_stack.slice_calibration import (
 from pymmcore_gui.galvo_calibration import storage
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
+
     from pymmcore_plus import CMMCorePlus
 
     from pymmcore_gui.galvo_calibration.analysis import CalibrationFit
@@ -52,10 +67,14 @@ __all__ = [
     "ACCEPTED_FORMAT",
     "METHOD_NAME",
     "AcceptOutcome",
+    "AcceptedPreview",
     "CalibrationStatus",
     "accept",
+    "accept_blockers",
     "build_record",
     "current_status",
+    "parse_when",
+    "read_accepted",
     "restore_from_file",
     "revert_to_nominal",
 ]
@@ -67,6 +86,12 @@ METHOD_NAME = "stage-referenced bead shift, two stage axes (galvo_calibration)"
 ACCEPTED_FORMAT = "galvo-calibration-accepted"
 #: How long to wait for the settings file to show the new record.
 SETTINGS_FILE_TIMEOUT_S = 5.0
+#: A record dated further ahead of the clock than this is refused as not real
+#: (the rig clock and Argus differ by about an hour).
+FUTURE_TOLERANCE = timedelta(days=1)
+#: Keys an ``accepted.json`` must have, and the keys of its record.
+_REQUIRED_KEYS = ("format", "format_version", "accepted_at", "record")
+_REQUIRED_RECORD_KEYS = ("slope_um_per_deg", "method", "measured_at")
 
 #: Fit fields copied into ``accepted.json`` as its summary.
 _FIT_SUMMARY_FIELDS = (
@@ -86,6 +111,8 @@ _FIT_SUMMARY_FIELDS = (
     "residual_rms_planes",
     "residual_rms_px",
     "n_volumes",
+    "step_um_opposite_row_sign",
+    "tilt_sign_matters",
     "warnings",
 )
 
@@ -169,6 +196,16 @@ def current_status() -> CalibrationStatus:
 # --------------------------------------------------------------------------- #
 
 
+def parse_when(text: str) -> datetime | None:
+    """A timestamp as written in ``run.json`` or a record, or None if unreadable.
+
+    ISO 8601 (``2026-12-04T10:15:00+01:00``, a trailing ``Z`` and a date alone are
+    accepted); the result keeps the timezone it was written with and is naive when
+    it had none. None for an empty or unparseable text. Never raises.
+    """
+    return storage.parse_time(text)
+
+
 def build_record(
     fit: CalibrationFit,
     *,
@@ -181,7 +218,9 @@ def build_record(
     Plain floats; the slope is always given; ``raw_data_path`` is the absolute
     run folder; ``measured_at`` is ISO 8601 with the timezone (``when``, default
     now; a naive ``when`` is taken as local time); the uncertainty is None
-    unless it is a finite number >= 0.
+    unless it is a finite number >= 0. Pass the time the data were measured
+    (``CalibrationRun.measured_at`` / ``RunAnalysis.measured_at``, through
+    :func:`parse_when`), not the time of the click.
     """
     when = datetime.now().astimezone() if when is None else when.astimezone()
     unc = valid_uncertainty(float(fit.slope_se_um_per_deg))
@@ -214,6 +253,61 @@ class AcceptOutcome:
     accepted_file: Path | None = None
 
 
+def accept_blockers(
+    fit: CalibrationFit,
+    *,
+    run_status: str = "completed",
+    missing: Sequence[str] = (),
+) -> list[str]:
+    """Reasons that forbid accepting ``fit``, as plain sentences (empty: none).
+
+    - the result depends on a tilt sign that has not been confirmed
+      (``fit.tilt_sign_matters``), with both candidate slopes;
+    - the slope is not a finite, plausible number (what ``save_slice_calibration``
+      would refuse anyway);
+    - the run did not complete (``run_status`` is set and is not
+      ``"completed"``: failed, cancelled or interrupted);
+    - the run folder lacks something its plan needs (``missing`` is not empty:
+      the sentences of ``RunAnalysis.missing``).
+
+    A fresh, complete run passes the defaults. Reads nothing but its arguments.
+    """
+    out: list[str] = []
+    if fit.tilt_sign_matters:
+        step_opp = float(fit.step_um_opposite_row_sign)
+        other = step_opp / float(fit.deg_per_plane)
+        out.append(
+            "The result depends on a sign that has not been confirmed on this "
+            "microscope (whether camera rows and the galvo sweep run the same way, "
+            "which matters because the stage plane is tilted along the scan axis): "
+            f"the candidates are {fit.slope_um_per_deg:.2f} and {other:.2f} um/deg. "
+            "Level the sample and measure again, or confirm the sign, before "
+            "accepting."
+        )
+    slope = fit.slope_um_per_deg
+    if plausible_slice_slope(slope) is None:
+        try:
+            finite = math.isfinite(float(slope))
+        except (TypeError, ValueError, OverflowError):
+            finite = False
+        if finite:
+            out.append(
+                f"The slope {float(slope):.6g} um/deg is not plausible (a finite "
+                f"number within {SLICE_SLOPE_PLAUSIBLE_FACTOR:g}x of the nominal "
+                f"{NOMINAL_SLICE_SLOPE_UM_PER_DEG:g} um/deg)."
+            )
+        else:
+            out.append(f"The fit gave no finite slope (got {slope!r} um/deg).")
+    if run_status and run_status != "completed":
+        out.append(
+            f"The run ended as '{run_status}', not 'completed'; only a completed "
+            "run can be accepted."
+        )
+    if missing:
+        out.append("The run folder is incomplete: " + " ".join(missing))
+    return out
+
+
 def _fit_summary(fit: CalibrationFit) -> dict[str, Any]:
     out: dict[str, Any] = {}
     for name in _FIT_SUMMARY_FIELDS:
@@ -221,6 +315,8 @@ def _fit_summary(fit: CalibrationFit) -> dict[str, Any]:
         out[name] = list(value) if isinstance(value, tuple) else value
     out["camera_pixel_um"] = float(fit.geometry.pixel_um)
     out["sheet_angle_deg"] = float(fit.geometry.theta_deg)
+    out["row_sign"] = int(fit.geometry.row_sign)
+    out["row_sign_confirmed"] = bool(fit.geometry.row_sign_confirmed)
     return out
 
 
@@ -323,15 +419,27 @@ def accept(
     sample: str,
     mmc: CMMCorePlus | None = None,
     when: datetime | None = None,
+    run_status: str = "completed",
+    missing: Sequence[str] = (),
     file_timeout_s: float = SETTINGS_FILE_TIMEOUT_S,
 ) -> AcceptOutcome:
     """Store the slope of ``fit`` as the slice calibration. Never raises.
 
-    Refused while an acquisition runs (only checked if ``mmc`` is given) and
-    for an implausible slope; nothing changes then. On success writes
-    ``accepted.json`` into ``run_dir`` with the new record, the previous one and
-    the fit summary.
+    Refused (nothing changes, ``message`` is the sentences of
+    :func:`accept_blockers`) while any blocker is left, while an acquisition runs
+    (only checked if ``mmc`` is given) and for an implausible slope. ``when`` is
+    the time the data were measured and becomes ``measured_at``: the caller must
+    pass it (``CalibrationRun.measured_at`` or ``RunAnalysis.measured_at`` through
+    :func:`parse_when`); without it the time of the call is recorded.
+    ``run_status`` and ``missing`` are passed to :func:`accept_blockers`.
+
+    On success writes ``accepted.json`` into ``run_dir`` with the new record, the
+    previous one and the fit summary; an ``accepted.json`` already there is first
+    moved to ``accepted.<n>.json`` (first free ``n``), never overwritten.
     """
+    blockers = accept_blockers(fit, run_status=run_status, missing=missing)
+    if blockers:
+        return AcceptOutcome(False, " ".join(blockers))
     try:
         record = build_record(fit, run_dir=run_dir, sample=sample, when=when)
     except Exception as e:
@@ -339,8 +447,9 @@ def accept(
     out = _store(record, what="accepted", mmc=mmc, file_timeout_s=file_timeout_s)
     if not out.ok:
         return out
-    path = Path(run_dir) / storage.ACCEPTED_FILE
+    path = Path(run_dir).absolute() / storage.ACCEPTED_FILE
     try:
+        _archive_existing(path)
         storage.write_json_atomic(
             path,
             {
@@ -350,7 +459,7 @@ def accept(
                 .astimezone()
                 .isoformat(timespec="seconds"),
                 "software": {"pymmcore_gui": pymmcore_gui.__version__},
-                "run_dir": str(run_dir),
+                "run_dir": str(path.parent),
                 "record": record.model_dump(),
                 "previous": None if out.previous is None else out.previous.model_dump(),
                 "fit": _fit_summary(fit),
@@ -374,6 +483,115 @@ def accept(
     )
 
 
+def _archive_existing(path: Path) -> None:
+    """Move an existing ``accepted.json`` to ``accepted.<n>.json`` (first free n)."""
+    if not path.exists():
+        return
+    stem, suffix = path.stem, path.suffix
+    for n in range(1, 10000):
+        target = path.with_name(f"{stem}.{n}{suffix}")
+        if not target.exists():
+            os.replace(path, target)
+            return
+    raise FileExistsError(f"no free name for the previous {path.name}")
+
+
+@dataclass
+class AcceptedPreview:
+    """An ``accepted.json`` read and checked, for display and for restoring.
+
+    ``record`` is the stored record (None if the file holds none that loads),
+    ``accepted_at`` and ``run_dir`` are as written (``""`` if absent), ``path`` is
+    the file read. ``problems`` are plain sentences; the record may only be stored
+    when there are none.
+    """
+
+    record: SliceCalibrationV1 | None
+    accepted_at: str
+    run_dir: str
+    problems: list[str] = field(default_factory=list)
+    path: Path = Path()
+
+
+def read_accepted(path: str | Path) -> AcceptedPreview:
+    """Read an ``accepted.json`` (or the run folder holding it) and check it.
+
+    Never raises. Problems are reported when the file cannot be read, is not an
+    accepted galvo calibration, has an unknown or newer ``format_version``, lacks a
+    required key (``format``, ``format_version``, ``accepted_at``, ``record`` and,
+    in the record, ``slope_um_per_deg``, ``method``, ``measured_at``), was not made
+    by :data:`METHOD_NAME`, has a slope that is not plausible, or has a
+    ``measured_at`` that is not a date or lies in the future.
+    """
+    file = Path(path)
+    if file.is_dir():
+        file = file / storage.ACCEPTED_FILE
+    prev = AcceptedPreview(record=None, accepted_at="", run_dir="", path=file)
+    try:
+        data = storage.read_json(file)
+    except Exception as e:
+        prev.problems.append(f"Cannot read {file}: {e}.")
+        return prev
+    probs = prev.problems
+    prev.accepted_at = str(data.get("accepted_at") or "")
+    prev.run_dir = str(data.get("run_dir") or "")
+    if data.get("format") != ACCEPTED_FORMAT:
+        probs.append("The file is not an accepted galvo calibration.")
+    version = data.get("format_version")
+    if isinstance(version, bool) or not isinstance(version, int):
+        probs.append(f"The file has an unknown format version ({version!r}).")
+    elif version > storage.FORMAT_VERSION:
+        probs.append(
+            f"The file has format version {version}, newer than the "
+            f"{storage.FORMAT_VERSION} this software reads."
+        )
+    absent = [k for k in _REQUIRED_KEYS if k not in data]
+    if absent:
+        probs.append("The file lacks: " + ", ".join(absent) + ".")
+    raw = data.get("record")
+    if "record" in data and not isinstance(raw, dict):
+        probs.append("The file holds no record.")
+        return prev
+    if not isinstance(raw, dict):
+        return prev
+    absent = [k for k in _REQUIRED_RECORD_KEYS if raw.get(k) is None]
+    if absent:
+        probs.append("The record lacks: " + ", ".join(absent) + ".")
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            rec = SliceCalibrationV1.model_validate(raw)
+    except ValidationError as e:
+        names = ", ".join(
+            sorted({".".join(str(p) for p in err["loc"]) for err in e.errors()})
+        )
+        probs.append(f"The record is invalid: wrong value in {names}.")
+        return prev
+    except Exception as e:
+        probs.append(f"The record is invalid ({e}).")
+        return prev
+    prev.record = rec
+    if raw.get("method") is not None and rec.method != METHOD_NAME:
+        probs.append(
+            f"The record was not made by this calibration (method {rec.method!r})."
+        )
+    if raw.get("slope_um_per_deg") is not None and (
+        plausible_slice_slope(raw.get("slope_um_per_deg")) is None
+    ):
+        probs.append(
+            f"The slope {raw.get('slope_um_per_deg')!r} um/deg is not plausible (a "
+            f"finite number within {SLICE_SLOPE_PLAUSIBLE_FACTOR:g}x of the nominal "
+            f"{NOMINAL_SLICE_SLOPE_UM_PER_DEG:g} um/deg)."
+        )
+    if raw.get("measured_at") is not None:
+        when = parse_when(rec.measured_at)
+        if when is None:
+            probs.append(f"The measurement time {rec.measured_at!r} is not a date.")
+        elif when.astimezone() > datetime.now().astimezone() + FUTURE_TOLERANCE:
+            probs.append(f"The measurement time {rec.measured_at!r} is in the future.")
+    return prev
+
+
 def restore_from_file(
     path: str | Path,
     *,
@@ -383,22 +601,19 @@ def restore_from_file(
     """Store again the record of an ``accepted.json`` (or of its run folder).
 
     The recovery when an older GUI version or a damaged settings file dropped
-    the calibration. Never raises.
+    the calibration. The file is checked with :func:`read_accepted` first; with any
+    problem nothing is stored and ``message`` lists them. Never raises.
     """
-    path = Path(path)
-    if path.is_dir():
-        path = path / storage.ACCEPTED_FILE
     try:
-        data = storage.read_json(path)
-        if data.get("format") != ACCEPTED_FORMAT:
-            raise ValueError("not an accepted galvo calibration")
-        raw = data["record"]
-        if not isinstance(raw, dict) or raw.get("slope_um_per_deg") is None:
-            raise ValueError("the file holds no slope")
-        record = SliceCalibrationV1.model_validate(raw)
+        prev = read_accepted(path)
     except Exception as e:
         return AcceptOutcome(False, f"Cannot restore from {path}: {e}")
-    return _store(record, what="restored", mmc=mmc, file_timeout_s=file_timeout_s)
+    if prev.problems or prev.record is None:
+        problems = prev.problems or ["The file holds no record."]
+        return AcceptOutcome(
+            False, f"Cannot restore from {prev.path}: " + " ".join(problems)
+        )
+    return _store(prev.record, what="restored", mmc=mmc, file_timeout_s=file_timeout_s)
 
 
 def revert_to_nominal(

@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import dataclasses
 import json
-from datetime import datetime
-from typing import TYPE_CHECKING
+from datetime import datetime, timedelta
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -23,19 +23,20 @@ from pymmcore_gui.galvo_calibration import acceptance
 from pymmcore_gui.galvo_calibration.acceptance import (
     METHOD_NAME,
     accept,
+    accept_blockers,
     build_record,
     current_status,
+    parse_when,
+    read_accepted,
     restore_from_file,
     revert_to_nominal,
 )
 from pymmcore_gui.galvo_calibration.analysis import (
     CalibrationFit,
+    Geometry,
     ShiftEstimate,
     fit_calibration,
 )
-
-if TYPE_CHECKING:
-    from pathlib import Path
 
 DEG_PER_PLANE = 0.005
 
@@ -218,3 +219,344 @@ def test_settings_file_is_reread_after_accept(tmp_path: Path) -> None:
         assert lost.ok
         assert lost.persisted is False
         assert "settings file" in lost.message and "restore from file" in lost.message
+
+
+# --------------------------------------------------------------------------- #
+# what forbids accepting
+# --------------------------------------------------------------------------- #
+
+
+def _tilt_sign_fit() -> CalibrationFit:
+    """A fit that depends on the unconfirmed tilt sign (exact model shifts)."""
+    pos = np.asarray(
+        [(0, 0), (10, 0), (-10, 0), (0, 10), (0, -10), (20, 0), (0, 20), (0, 0)],
+        dtype=float,
+    )
+    g = Geometry()
+    step = 0.455
+    tilt = np.tan(np.radians(1.0))
+    shifts = []
+    for i in range(1, len(pos)):
+        x, y = pos[i] - pos[0]
+        dz = tilt * y  # the stage plane tilts along the scan
+        du = dz / (g.pixel_um * g.sin_theta)
+        dk = (y + du * g.pixel_um * g.cos_theta) / step  # rows against the sweep
+        shifts.append(
+            ShiftEstimate(
+                dk=dk,
+                du=du,
+                dv=x / g.pixel_um,
+                se_dk=0.01,
+                se_du=0.01,
+                se_dv=0.01,
+                n_beads=30,
+                n_beads_ku=20,
+                dk_ku=dk,
+                dk_disagreement=0.0,
+                n_ref_beads=30,
+                n_moved_beads=30,
+                vote_ratio=0.1,
+            )
+        )
+    return fit_calibration(
+        pos, shifts, deg_per_plane=DEG_PER_PLANE, nominal_step_um=0.5, geometry=g
+    )
+
+
+def test_a_clean_complete_run_has_no_blockers() -> None:
+    fit = _fit()
+    assert not fit.tilt_sign_matters
+    assert accept_blockers(fit) == []
+    assert accept_blockers(fit, run_status="completed", missing=()) == []
+    assert accept_blockers(fit, run_status="") == []
+
+
+def test_an_unconfirmed_tilt_sign_blocks_and_names_both_candidates(
+    tmp_path: Path,
+) -> None:
+    fit = _tilt_sign_fit()
+    assert fit.tilt_sign_matters
+    blockers = accept_blockers(fit)
+    assert len(blockers) == 1
+    other = fit.step_um_opposite_row_sign / fit.deg_per_plane
+    assert f"{fit.slope_um_per_deg:.2f}" in blockers[0]
+    assert f"{other:.2f}" in blockers[0]
+    assert "not been confirmed" in blockers[0]
+    before = slice_calibration()
+    out = accept(fit, run_dir=tmp_path, sample="beads")
+    assert not out.ok
+    assert out.message == " ".join(blockers)
+    assert slice_calibration() == before  # nothing changed
+    assert not (tmp_path / "accepted.json").exists()
+    # the same data with the sign confirmed is no longer blocked
+    confirmed = dataclasses.replace(
+        fit, geometry=Geometry(row_sign=1, row_sign_confirmed=True)
+    )
+    confirmed = dataclasses.replace(confirmed, tilt_sign_matters=False)
+    assert accept_blockers(confirmed) == []
+
+
+@pytest.mark.parametrize("slope", [float("nan"), float("inf"), -91.0, 0.0, 1e6, 1.0])
+def test_a_slope_that_is_not_finite_or_plausible_blocks(
+    slope: float, tmp_path: Path
+) -> None:
+    bad = dataclasses.replace(_fit(), slope_um_per_deg=slope)
+    blockers = accept_blockers(bad)
+    assert len(blockers) == 1
+    assert "slope" in blockers[0]
+    out = accept(bad, run_dir=tmp_path, sample="")
+    assert not out.ok and out.message == " ".join(blockers)
+    assert slice_calibration() == SliceCalibrationV1()
+
+
+def test_a_run_that_did_not_complete_or_lacks_parts_blocks(tmp_path: Path) -> None:
+    fit = _fit()
+    for status in ("failed", "cancelled", "running"):
+        blockers = accept_blockers(fit, run_status=status)
+        assert len(blockers) == 1 and status in blockers[0]
+    blockers = accept_blockers(
+        fit, missing=["2 of 6 planned volumes were not measured.", "No result.json."]
+    )
+    assert len(blockers) == 1
+    assert "2 of 6 planned volumes" in blockers[0] and "No result.json" in blockers[0]
+    out = accept(
+        fit,
+        run_dir=tmp_path,
+        sample="",
+        run_status="cancelled",
+        missing=["2 of 6 planned volumes were not measured."],
+    )
+    assert not out.ok and "cancelled" in out.message and "2 of 6" in out.message
+    assert slice_calibration() == SliceCalibrationV1()
+    # several reasons are all listed
+    bad = dataclasses.replace(fit, slope_um_per_deg=float("nan"))
+    assert len(accept_blockers(bad, run_status="failed")) == 2
+
+
+# --------------------------------------------------------------------------- #
+# reading an accepted.json before storing it
+# --------------------------------------------------------------------------- #
+
+
+def _good_file(tmp_path: Path, **record: object) -> dict[str, object]:
+    """The content of a valid accepted.json, with ``record`` fields overridden."""
+    rec: dict[str, object] = {
+        "slope_um_per_deg": 91.0,
+        "uncertainty_um_per_deg": 0.3,
+        "measured_at": "2026-12-04T10:00:00+00:00",
+        "method": METHOD_NAME,
+        "sample": "beads",
+        "raw_data_path": str(tmp_path),
+    }
+    rec.update(record)
+    return {
+        "format": acceptance.ACCEPTED_FORMAT,
+        "format_version": 1,
+        "accepted_at": "2026-12-04T11:00:00+00:00",
+        "run_dir": str(tmp_path),
+        "record": rec,
+    }
+
+
+def _write(tmp_path: Path, data: dict[str, object]) -> Path:
+    path = tmp_path / "accepted.json"
+    path.write_text(json.dumps(data))
+    return path
+
+
+def test_read_accepted_of_a_good_file_and_of_what_accept_wrote(tmp_path: Path) -> None:
+    prev = read_accepted(_write(tmp_path, _good_file(tmp_path)))
+    assert prev.problems == []
+    assert prev.record is not None and prev.record.slope_um_per_deg == 91.0
+    assert prev.accepted_at == "2026-12-04T11:00:00+00:00"
+    assert prev.run_dir == str(tmp_path)
+    assert prev.path == tmp_path / "accepted.json"
+
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    out = accept(_fit(), run_dir=run_dir, sample="beads")
+    assert out.ok
+    for target in (run_dir, run_dir / "accepted.json"):  # folder or file
+        got = read_accepted(target)
+        assert got.problems == [], got.problems
+        assert got.record == out.record
+        assert got.run_dir == str(run_dir)
+
+
+@pytest.mark.parametrize(
+    ("mutate", "words"),
+    [
+        # reviewer probe A: typed by hand, a date next year
+        (
+            lambda d: d["record"].update(  # type: ignore[attr-defined]
+                slope_um_per_deg=250.0, method="typed by hand", measured_at="next year"
+            ),
+            ("method", "not a date"),
+        ),
+        # reviewer probe A: another slope key, a newer format
+        (
+            lambda d: (
+                d.update(format_version=99),
+                d["record"].update(slope=60, uncertainty=55),  # type: ignore[attr-defined]
+                d["record"].pop("slope_um_per_deg"),  # type: ignore[attr-defined]
+            ),
+            ("format version 99", "lacks: slope_um_per_deg"),
+        ),
+        (lambda d: d.update(format="other"), ("not an accepted galvo calibration",)),
+        (lambda d: d.update(format_version="1"), ("unknown format version",)),
+        (lambda d: d.pop("format_version"), ("unknown format version", "lacks")),
+        (lambda d: d.pop("accepted_at"), ("lacks: accepted_at",)),
+        (lambda d: d.pop("record"), ("lacks: record",)),
+        (lambda d: d.update(record=[1]), ("holds no record",)),
+        (
+            lambda d: d["record"].update(method="other method"),  # type: ignore[attr-defined]
+            ("method 'other method'",),
+        ),
+        (
+            lambda d: d["record"].update(slope_um_per_deg=1000.0),  # type: ignore[attr-defined]
+            ("not plausible",),
+        ),
+        (
+            lambda d: d["record"].update(slope_um_per_deg="ninety"),  # type: ignore[attr-defined]
+            ("invalid", "slope_um_per_deg"),
+        ),
+        (
+            lambda d: d["record"].update(measured_at="2999-01-01T00:00:00+00:00"),  # type: ignore[attr-defined]
+            ("in the future",),
+        ),
+        (
+            lambda d: d["record"].update(measured_at="2999-01-01"),  # type: ignore[attr-defined]
+            ("in the future",),
+        ),
+        (
+            lambda d: d["record"].pop("measured_at"),  # type: ignore[attr-defined]
+            ("lacks: measured_at",),
+        ),
+        (
+            lambda d: d["record"].update(method=None),  # type: ignore[attr-defined]
+            ("lacks: method",),
+        ),
+    ],
+)
+def test_read_accepted_reports_every_problem_of_a_crafted_file(
+    tmp_path: Path, mutate: object, words: tuple[str, ...]
+) -> None:
+    data = _good_file(tmp_path)
+    mutate(data)  # type: ignore[operator]
+    prev = read_accepted(_write(tmp_path, data))
+    text = " ".join(prev.problems)
+    assert prev.problems, "a crafted file must have a problem"
+    for w in words:
+        assert w in text, (w, prev.problems)
+    # and restoring it refuses and stores nothing
+    out = restore_from_file(tmp_path)
+    assert not out.ok
+    assert "Cannot restore" in out.message
+    assert prev.problems[0] in out.message
+    assert slice_calibration() == SliceCalibrationV1()
+
+
+def test_read_accepted_of_a_missing_or_unreadable_file(tmp_path: Path) -> None:
+    prev = read_accepted(tmp_path)  # a folder without accepted.json
+    assert prev.record is None and prev.problems
+    (tmp_path / "accepted.json").write_text("{not json")
+    prev = read_accepted(tmp_path)
+    assert prev.record is None and "Cannot read" in prev.problems[0]
+    (tmp_path / "accepted.json").write_text("[1, 2]")
+    assert read_accepted(tmp_path).problems
+
+
+def test_a_date_a_few_hours_ahead_is_not_called_the_future(tmp_path: Path) -> None:
+    # the rig clock and Argus differ by about an hour
+    ahead = (datetime.now().astimezone() + timedelta(hours=2)).isoformat(
+        timespec="seconds"
+    )
+    prev = read_accepted(_write(tmp_path, _good_file(tmp_path, measured_at=ahead)))
+    assert prev.problems == []
+    # a date-only record and a naive time are dates too
+    for when in ("2026-01-01", "2026-12-04T10:00:00", "2026-12-04T10:00:00Z"):
+        got = read_accepted(_write(tmp_path, _good_file(tmp_path, measured_at=when)))
+        assert got.problems == [], (when, got.problems)
+
+
+def test_restore_from_file_stores_a_good_file(tmp_path: Path) -> None:
+    out = restore_from_file(_write(tmp_path, _good_file(tmp_path)))
+    assert out.ok, out.message
+    assert slice_calibration().slope_um_per_deg == 91.0
+    assert slice_calibration().method == METHOD_NAME
+
+
+# --------------------------------------------------------------------------- #
+# the time of the measurement, a second accept, strict JSON
+# --------------------------------------------------------------------------- #
+
+
+def test_parse_when() -> None:
+    got = parse_when("2026-12-04T10:15:00+01:00")
+    assert got is not None and got.utcoffset() == timedelta(hours=1)
+    z = parse_when("2026-12-04T10:15:00Z")
+    assert z is not None and z.utcoffset() == timedelta(0)
+    naive = parse_when("2026-12-04T10:15:00")
+    assert naive is not None and naive.tzinfo is None
+    assert parse_when("2026-12-04") == datetime(2026, 12, 4)
+    for bad in ("", "  ", "yesterday", "2026-13-45", None, 3):
+        assert parse_when(bad) is None  # type: ignore[arg-type]
+
+
+def test_accept_records_the_measurement_time_it_is_given(tmp_path: Path) -> None:
+    when = parse_when("2026-12-01T09:30:00+00:00")
+    out = accept(_fit(), run_dir=tmp_path, sample="beads", when=when)
+    assert out.ok and out.record is not None
+    assert datetime.fromisoformat(out.record.measured_at) == when
+    assert slice_calibration().measured_at == out.record.measured_at
+    data = json.loads((tmp_path / "accepted.json").read_text())
+    assert data["record"]["measured_at"] == out.record.measured_at
+    assert data["accepted_at"] != data["record"]["measured_at"]  # click time apart
+
+
+def test_a_second_accept_keeps_the_first_accepted_json(tmp_path: Path) -> None:
+    first = accept(_fit(0.455), run_dir=tmp_path, sample="a")
+    second = accept(_fit(0.46), run_dir=tmp_path, sample="b")
+    third = accept(_fit(0.45), run_dir=tmp_path, sample="c")
+    assert first.ok and second.ok and third.ok
+    names = sorted(p.name for p in tmp_path.glob("accepted*.json"))
+    assert names == ["accepted.1.json", "accepted.2.json", "accepted.json"]
+    slopes = {
+        n: json.loads((tmp_path / n).read_text())["record"]["slope_um_per_deg"]
+        for n in names
+    }
+    assert slopes["accepted.1.json"] == pytest.approx(0.455 / DEG_PER_PLANE)
+    assert slopes["accepted.2.json"] == pytest.approx(0.46 / DEG_PER_PLANE)
+    assert slopes["accepted.json"] == pytest.approx(0.45 / DEG_PER_PLANE)
+    # the archived files still restore
+    assert restore_from_file(tmp_path / "accepted.1.json").ok
+    assert not list(tmp_path.glob("*.part"))
+
+
+def test_accepted_json_names_the_run_dir_absolutely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "rel").mkdir()
+    out = accept(_fit(), run_dir="rel", sample="")
+    assert out.ok, out.message
+    data = json.loads((tmp_path / "rel" / "accepted.json").read_text())
+    assert Path(data["run_dir"]).is_absolute()
+    assert Path(data["run_dir"]) == tmp_path / "rel"
+    assert Path(data["record"]["raw_data_path"]).is_absolute()
+
+
+def test_accepted_json_is_strict_json(tmp_path: Path) -> None:
+    def no_constant(name: str) -> None:
+        raise AssertionError(f"non-JSON token {name}")
+
+    fit = dataclasses.replace(
+        _fit(), residual_rms_px=float("nan"), slope_se_um_per_deg=float("inf")
+    )
+    out = accept(fit, run_dir=tmp_path, sample="")
+    assert out.ok, out.message
+    text = (tmp_path / "accepted.json").read_text()
+    assert "NaN" not in text and "Infinity" not in text
+    data = json.loads(text, parse_constant=no_constant)
+    assert data["fit"]["residual_rms_px"] is None
+    assert data["record"]["uncertainty_um_per_deg"] is None

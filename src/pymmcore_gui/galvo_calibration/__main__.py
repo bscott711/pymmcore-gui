@@ -3,7 +3,8 @@
 Usage: ``python -m pymmcore_gui.galvo_calibration <run folder> [--json]``.
 Prints the result recomputed from the folder's projections and read-back stage
 positions alone (no rig, no settings), as text or, with ``--json``, as JSON.
-Exit status 0 when a fit was obtained, 1 otherwise.
+Exit status 0 when a fit was obtained, 1 otherwise. The JSON is strict: a number
+that is not finite is ``null``, never ``NaN`` or ``Infinity``.
 """
 
 from __future__ import annotations
@@ -14,7 +15,11 @@ import math
 import sys
 from typing import TYPE_CHECKING, Any
 
-from pymmcore_gui.galvo_calibration.analysis import CalibrationFit, to_json_dict
+from pymmcore_gui.galvo_calibration.analysis import (
+    CalibrationFit,
+    strict_json,
+    to_json_dict,
+)
 from pymmcore_gui.galvo_calibration.storage import RunAnalysis, analyze_run_folder
 
 if TYPE_CHECKING:
@@ -30,6 +35,7 @@ def format_text(res: RunAnalysis) -> str:
     lines = [
         f"Run folder: {res.run_dir}",
         f"Stored run status: {res.run_status or '?'}",
+        f"Measured at: {res.measured_at or '?'}",
     ]
     lines.append(
         f"Volumes: {len(res.volumes)}; galvo step {_num(res.deg_per_plane, '.6f')} "
@@ -71,12 +77,13 @@ def format_text(res: RunAnalysis) -> str:
 
 
 def to_json(res: RunAnalysis) -> dict[str, Any]:
-    """JSON-ready dict of a re-analysis."""
-    return {
+    """JSON-ready dict of a re-analysis (no non-finite number: those are None)."""
+    out: dict[str, Any] = {
         "run_dir": str(res.run_dir),
         "status": res.status,
         "error": res.error,
         "run_status": res.run_status,
+        "measured_at": res.measured_at,
         "camera": res.camera,
         "deg_per_plane": res.deg_per_plane,
         "nominal_step_um": res.nominal_step_um,
@@ -93,6 +100,8 @@ def to_json(res: RunAnalysis) -> dict[str, Any]:
         "warnings": list(res.warnings),
         "missing": list(res.missing),
     }
+    strict: dict[str, Any] = strict_json(out)
+    return strict
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -107,7 +116,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     res = analyze_run_folder(args.run_dir, camera=args.camera)
     if args.json:
-        print(json.dumps(to_json(res), indent=2))
+        print(json.dumps(to_json(res), indent=2, allow_nan=False))
     else:
         print(format_text(res))
     return 0 if res.fit is not None else 1

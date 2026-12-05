@@ -8,16 +8,20 @@ stage rotated by 12 deg (see ``_galvo_calibration_fakes.py``).
 
 from __future__ import annotations
 
+import enum
 import importlib.util
 import json
+import os
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
+import useq
 
 from pymmcore_gui.galvo_calibration import storage
 from pymmcore_gui.galvo_calibration.analysis import CalibrationFit, VolumeProjections
@@ -29,6 +33,7 @@ from pymmcore_gui.galvo_calibration.sequence import (
     Progress,
     _VolumeCollector,
     check_ready,
+    opm_mode_problem,
 )
 
 if TYPE_CHECKING:
@@ -198,7 +203,7 @@ def _break_galvo(rig: Any) -> None:
     ("breaker", "plan_kwargs", "words"),
     [
         (_break_mda_running, {}, "acquisition is running"),
-        (_break_engine, {}, "not the ASI SPIM engine"),
+        (_break_engine, {}, "not the light-sheet engine"),
         (_break_stage, {}, "No XY stage"),
         (_break_galvo, {}, "galvo"),
         (None, {"laser_config": "999nm"}, "not a preset"),
@@ -550,4 +555,453 @@ def test_a_raising_progress_callback_does_not_stop_the_run(
 
     result = _run(rig, _plan(tmp_path, move_distances_um=(10.0,)), on_progress=bad)
     assert result.status == "completed"
+    _assert_rig_restored(rig, result)
+
+
+# --------------------------------------------------------------------------- #
+# somebody else's acquisition
+# --------------------------------------------------------------------------- #
+
+
+def _user_sequence() -> useq.MDASequence:
+    return useq.MDASequence(
+        channels=[useq.Channel(config="488nm", group="Lasers", exposure=20.0)],
+        z_plan=useq.ZRangeAround(range=40.0, step=0.5),
+    )
+
+
+def _foreign_between_volumes(rig: Any, tmp_path: Path) -> tuple[CalibrationRun, Any]:
+    """The user presses Run in the MDA widget between two calibration volumes.
+
+    The fake rig holds the user's acquisition running (it waits for a cancel).
+    Returns the calibration's result and the user's thread, still running.
+    """
+    core = rig.core
+    user: dict[str, Any] = {}
+    calls = {"n": 0}
+
+    def sleep(_s: float) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:  # after the 2nd stage move, before calibration volume 3
+            rig.pause_at = (rig.volumes_started, 5)
+            user["thread"] = core.run_mda(_user_sequence())
+            assert rig.paused.wait(10)
+
+    result = _sequence(rig, _plan(tmp_path), sleep=sleep).run()
+    return result, user["thread"]
+
+
+def _end_user_acquisition(rig: Any, thread: threading.Thread) -> None:
+    rig.core.mda.cancel()
+    thread.join(15)
+    assert not thread.is_alive()
+    rig.join_threads()
+
+
+def test_a_foreign_acquisition_started_between_volumes_is_reported(
+    rig: Any, tmp_path: Path
+) -> None:
+    result, user_thread = _foreign_between_volumes(rig, tmp_path)
+    try:
+        # the calibration stops at once and says why, in plain words
+        assert result.status == "failed"
+        assert "another acquisition is running" in result.error
+        assert "Do not start an acquisition while a calibration runs" in result.error
+        # the restore still ran every step, lasers off first
+        names = [s.step for s in result.restore]
+        assert names[:3] == ["acquisition", "lasers_off", "stage"]
+        assert names[-1] == "foreign_acquisition"
+        steps = {s.step: s for s in result.restore}
+        assert all(s.ok for n, s in steps.items() if n != "foreign_acquisition")
+        foreign = steps["foreign_acquisition"]
+        assert foreign.ok is False
+        assert foreign.detail == (
+            "another acquisition was running while the calibration put the rig "
+            "back: lasers were switched off and the stage and galvo were moved "
+            "under it; discard that acquisition"
+        )
+        assert result.restored_ok is False
+        assert any(foreign.detail in w for w in result.warnings)
+        # the rig is back and the lasers were switched off ...
+        assert rig.restored() == []
+        assert rig.lasers_off_last()
+        log = [e[0] for e in rig.core.log]
+        assert log.index("lasers_off") < len(log) - 1 - log[::-1].index("setXYPosition")
+        # ... and the user's acquisition was not cancelled by the calibration
+        assert user_thread.is_alive()
+        assert rig.core.mda.is_running()
+        run = json.loads((result.run_dir / "run.json").read_text())  # type: ignore[union-attr]
+        assert run["restored_ok"] is False
+        assert run["restore"][-1]["step"] == "foreign_acquisition"
+    finally:
+        _end_user_acquisition(rig, user_thread)
+
+
+def test_a_foreign_acquisition_started_during_the_restore_is_reported(
+    rig: Any, tmp_path: Path
+) -> None:
+    """The user's acquisition appears while the restore runs (after its first step)."""
+    started: list[threading.Thread] = []
+
+    def lasers_off() -> None:
+        rig.lasers_off()
+        if not started:
+            rig.pause_at = (rig.volumes_started, 5)
+            started.append(rig.core.run_mda(_user_sequence()))
+            assert rig.paused.wait(10)
+
+    result = _run_without_join(
+        rig, _plan(tmp_path, move_distances_um=(10.0,)), lasers_off=lasers_off
+    )
+    try:
+        assert result.status == "completed"
+        assert result.restore[-1].step == "foreign_acquisition"
+        assert result.restore[-1].ok is False
+        assert result.restored_ok is False
+        assert started[0].is_alive()
+    finally:
+        _end_user_acquisition(rig, started[0])
+
+
+def test_a_clean_run_has_no_foreign_acquisition_step(rig: Any, tmp_path: Path) -> None:
+    result = _run(rig, _plan(tmp_path, move_distances_um=(10.0,)))
+    assert "foreign_acquisition" not in [s.step for s in result.restore]
+    assert result.restored_ok
+
+
+def test_run_mda_raising_for_another_reason_keeps_its_text(
+    rig: Any, tmp_path: Path
+) -> None:
+    real = rig.core.run_mda
+    calls = {"n": 0}
+
+    def run_mda(events: Any, *, output: Any = None) -> threading.Thread:
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise RuntimeError("the engine refused the sequence")
+        return real(events, output=output)
+
+    rig.core.run_mda = run_mda
+    result = _run(rig, _plan(tmp_path))
+    assert result.status == "failed"
+    assert "Could not start volume 3: the engine refused the sequence" in result.error
+    assert "another acquisition" not in result.error
+    assert len(result.volumes) == 2
+    assert "foreign_acquisition" not in [s.step for s in result.restore]
+    _assert_rig_restored(rig, result)
+
+
+# --------------------------------------------------------------------------- #
+# volumes that time out, hang, or are cancelled inside a device wait
+# --------------------------------------------------------------------------- #
+
+
+def test_a_volume_that_times_out_fails_and_restores(rig: Any, tmp_path: Path) -> None:
+    rig.pause_at = (1, 20)  # volume 2 stalls until the runner is cancelled
+    t0 = time.monotonic()
+    result = _run(rig, _plan(tmp_path), volume_timeout_s=0.3)
+    assert time.monotonic() - t0 < 20
+    assert result.status == "failed"
+    assert "did not finish within 0.3 s" in result.error
+    assert len(result.volumes) == 1
+    assert rig.frames_sent < 2 * N_PLANES
+    _assert_rig_restored(rig, result)
+
+
+def test_a_volume_that_never_stops_is_bounded_and_the_rest_is_restored(
+    rig: Any, tmp_path: Path
+) -> None:
+    hold = threading.Event()
+    rig.pause_at = (1, 20)
+    rig.wait_for_cancel = lambda timeout=10.0: hold.wait(8)  # ignores the cancel
+    t0 = time.monotonic()
+    try:
+        result = _run_without_join(
+            rig, _plan(tmp_path), volume_timeout_s=0.3, join_timeout_s=0.5
+        )
+        assert time.monotonic() - t0 < 7  # bounded: it did not wait for the hold
+        assert any(t.is_alive() for t in rig.core.mda_threads)  # still hung
+        assert result.status == "failed"
+        assert "did not stop" in result.error
+        steps = {s.step: s for s in result.restore}
+        assert steps["acquisition"].ok is False
+        assert "did not stop within 0.5 s" in steps["acquisition"].detail
+        assert all(s.ok for n, s in steps.items() if n != "acquisition")
+        assert result.restored_ok is False
+        assert any("not fully restored" in w for w in result.warnings)
+        # lasers off and everything else back although the volume hangs
+        assert [e for e in rig.core.log if e[0] == "lasers_off"]
+        assert rig.restored() == []
+        # a hung volume of our own is not somebody else's acquisition
+        assert "foreign_acquisition" not in steps
+    finally:
+        hold.set()
+        rig.join_threads()
+
+
+def _run_without_join(rig: Any, plan: CalibrationPlan, **kwargs: Any) -> CalibrationRun:
+    return _sequence(rig, plan, **kwargs).run()
+
+
+def test_cancel_inside_the_stage_wait(rig: Any, tmp_path: Path) -> None:
+    box: dict[str, Any] = {}
+    real = rig.core.waitForDevice
+
+    def wait(label: str) -> None:
+        if "seq" in box and not box.get("done"):
+            box["done"] = True
+            box["seq"].cancel()
+        real(label)
+
+    rig.core.waitForDevice = wait
+    seq = _sequence(rig, _plan(tmp_path))
+    box["seq"] = seq
+    result = seq.run()
+    rig.join_threads()
+    assert box["done"]
+    assert result.status == "cancelled"
+    assert "after a stage move" in result.error
+    assert len(result.volumes) == 1  # the reference only
+    assert rig.volumes_started == 1
+    _assert_rig_restored(rig, result)
+
+
+# --------------------------------------------------------------------------- #
+# a locked run.json, strict JSON
+# --------------------------------------------------------------------------- #
+
+
+def test_a_locked_run_json_after_a_volume_is_a_warning_not_the_end(
+    rig: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = storage.write_json_atomic
+
+    def locked(path: Any, data: Any, **kwargs: Any) -> None:
+        # the progress rewrites (volumes, not finished yet) hit a locked file
+        if (
+            Path(path).name == "run.json"
+            and data["volumes"]
+            and not data["finished_at"]
+        ):
+            raise PermissionError(13, "the file is in use", str(path))
+        real(path, data, **kwargs)
+
+    monkeypatch.setattr(storage, "write_json_atomic", locked)
+    result = _run(rig, _plan(tmp_path, move_distances_um=(10.0,)))
+    assert result.status == "completed", result.error
+    assert result.fit is not None
+    assert len(result.volumes) == 6
+    updates = [w for w in result.warnings if "Could not update run.json" in w]
+    assert len(updates) == 6
+    assert "after volume 1" in updates[0] and "the measurement continues" in updates[0]
+    _assert_rig_restored(rig, result)
+    # the final write still happened and holds every volume
+    run = json.loads((result.run_dir / "run.json").read_text())  # type: ignore[union-attr]
+    assert run["status"] == "completed" and len(run["volumes"]) == 6
+    assert run["finished_at"]
+
+
+def test_a_run_that_fails_on_a_locked_rename_is_not_a_crash(
+    rig: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With the real ``os.replace`` failing twice, the retry hides it completely."""
+    real = os.replace
+    fails = {"n": 0}
+
+    def flaky(src: Any, dst: Any) -> None:
+        if str(dst).endswith("run.json") and fails["n"] < 2:
+            fails["n"] += 1
+            raise PermissionError(13, "the file is in use", str(dst))
+        real(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky)
+    result = _run(rig, _plan(tmp_path, move_distances_um=(10.0,)))
+    assert result.status == "completed", result.error
+    assert fails["n"] == 2
+    assert not any("Could not update" in w for w in result.warnings)
+
+
+def test_every_file_of_a_run_is_strict_json_and_measured_at_is_set(
+    rig: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import dataclasses
+    import math
+
+    real_fit = storage.fit_calibration
+
+    def with_nonfinite(*args: Any, **kwargs: Any) -> CalibrationFit:
+        fit = real_fit(*args, **kwargs)
+        return dataclasses.replace(
+            fit,
+            repeat_position_disagreement=math.nan,
+            residual_rms_px=math.inf,
+            reduced_chi2=(math.nan, 1.0, 2.0),
+        )
+
+    monkeypatch.setattr(storage, "fit_calibration", with_nonfinite)
+    result = _run(rig, _plan(tmp_path, move_distances_um=(10.0,)))
+    assert result.status == "completed", result.error
+    assert result.run_dir is not None
+
+    def no_constant(name: str) -> None:
+        raise AssertionError(f"non-JSON token {name}")
+
+    files = sorted(result.run_dir.glob("*.json"))
+    assert {f.name for f in files} == {"run.json", "result.json"}
+    for f in files:
+        text = f.read_text()
+        assert "NaN" not in text and "Infinity" not in text
+        json.loads(text, parse_constant=no_constant)
+    res = json.loads((result.run_dir / "result.json").read_text())
+    assert res["fit"]["repeat_position_disagreement"] is None
+    assert res["fit"]["residual_rms_px"] is None
+    assert res["fit"]["reduced_chi2"][0] is None
+    # and the stored result reads back, with NaN where it was null
+    from pymmcore_gui.galvo_calibration.analysis import from_json_dict
+
+    again = from_json_dict(CalibrationFit, res["fit"])
+    assert math.isnan(again.repeat_position_disagreement)
+
+    # the time of the last volume used travels with the run
+    assert result.measured_at == result.volumes[-1].time
+    assert result.measured_at
+    assert storage.parse_time(result.measured_at) is not None
+    assert storage.parse_time(result.measured_at).tzinfo is not None  # type: ignore[union-attr]
+    assert storage.analyze_run_folder(result.run_dir).measured_at == result.measured_at
+
+
+# --------------------------------------------------------------------------- #
+# EPI / OPM mode guard
+# --------------------------------------------------------------------------- #
+
+
+class _ScopeMode(enum.Enum):
+    OPM = "opm"
+    EPI = "epi"
+
+
+@pytest.fixture
+def scope_mode(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """A stand-in ``pymmcore_gui.epi._mode`` whose mode the test switches."""
+    state: dict[str, Any] = {"mode": _ScopeMode.OPM, "raises": None}
+
+    def current_mode() -> _ScopeMode:
+        if state["raises"] is not None:
+            raise state["raises"]
+        mode: _ScopeMode = state["mode"]
+        return mode
+
+    module = type(sys)("pymmcore_gui.epi._mode")
+    module.current_mode = current_mode  # type: ignore[attr-defined]
+    module.ScopeMode = _ScopeMode  # type: ignore[attr-defined]
+    package = type(sys)("pymmcore_gui.epi")
+    package._mode = module  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "pymmcore_gui.epi", package)
+    monkeypatch.setitem(sys.modules, "pymmcore_gui.epi._mode", module)
+    return state
+
+
+def test_opm_mode_problem_follows_the_mode(scope_mode: dict[str, Any]) -> None:
+    assert opm_mode_problem() is None
+    scope_mode["mode"] = _ScopeMode.EPI
+    assert opm_mode_problem() == "EPI mode is active; switch to OPM first."
+    scope_mode["mode"] = _ScopeMode.OPM
+    assert opm_mode_problem() is None
+
+
+def test_opm_mode_problem_without_the_module_or_with_a_broken_one(
+    monkeypatch: pytest.MonkeyPatch,
+    scope_mode: dict[str, Any],
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    scope_mode["raises"] = RuntimeError("mode file unreadable")
+    with caplog.at_level("DEBUG", logger="pymmcore_gui.galvo_calibration.sequence"):
+        assert opm_mode_problem() is None
+    assert "mode file unreadable" in caplog.text
+    # the module is absent (a build without the EPI mode): ImportError -> None
+    monkeypatch.setitem(sys.modules, "pymmcore_gui.epi._mode", None)  # type: ignore[arg-type]
+    assert opm_mode_problem() is None
+    # a module without the expected names: any other error -> None
+    broken = type(sys)("pymmcore_gui.epi._mode")
+    monkeypatch.setitem(sys.modules, "pymmcore_gui.epi._mode", broken)
+    assert opm_mode_problem() is None
+
+
+def test_opm_mode_problem_without_a_module_in_this_tree(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in ("pymmcore_gui.epi", "pymmcore_gui.epi._mode"):
+        monkeypatch.setitem(sys.modules, name, None)  # type: ignore[arg-type]
+    assert opm_mode_problem() is None
+
+
+def test_epi_mode_is_refused_before_any_hardware_call(
+    rig: Any, tmp_path: Path, scope_mode: dict[str, Any]
+) -> None:
+    scope_mode["mode"] = _ScopeMode.EPI
+    _break_engine(rig)  # in EPI mode the installed engine is not the light-sheet one
+    plan = _plan(tmp_path / "runs")
+    problems = check_ready(rig.core, plan)
+    assert "EPI mode is active; switch to OPM first." in problems
+    assert not any("engine" in p for p in problems)  # the cause, not the symptom
+    result = _sequence(rig, plan).run()
+    assert result.status == "failed"
+    assert result.error == "EPI mode is active; switch to OPM first."
+    assert result.run_dir is None and result.restore == []
+    assert rig.core.writes() == [] and rig.core.mda_calls == []
+    assert not (tmp_path / "runs").exists()
+
+
+def test_opm_mode_runs_normally(
+    rig: Any, tmp_path: Path, scope_mode: dict[str, Any]
+) -> None:
+    assert check_ready(rig.core, _plan(tmp_path)) == []
+    result = _run(rig, _plan(tmp_path, move_distances_um=(10.0,)))
+    assert result.status == "completed", result.error
+    _assert_rig_restored(rig, result)
+
+
+def test_the_engine_is_read_at_the_time_of_use(
+    rig: Any, tmp_path: Path, scope_mode: dict[str, Any]
+) -> None:
+    """Not the light-sheet engine and not EPI mode: the engine text says so."""
+    _break_engine(rig)
+    problems = check_ready(rig.core, _plan(tmp_path))
+    assert any("not the light-sheet engine" in p for p in problems)
+    rig.core.mda.set_engine(rig.core.engine)  # the toggle installs the real one again
+    assert check_ready(rig.core, _plan(tmp_path)) == []
+
+
+def test_a_mode_switch_between_volumes_stops_the_run_and_restores(
+    rig: Any, tmp_path: Path, scope_mode: dict[str, Any]
+) -> None:
+    calls = {"n": 0}
+
+    def sleep(_s: float) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:  # after the 2nd stage move
+            scope_mode["mode"] = _ScopeMode.EPI
+
+    result = _run(rig, _plan(tmp_path), sleep=sleep)
+    assert result.status == "failed"
+    assert result.error == "EPI mode is active; switch to OPM first."
+    assert 1 <= len(result.volumes) < 10
+    assert len(rig.core.mda_calls) == len(result.volumes)  # no volume in EPI mode
+    _assert_rig_restored(rig, result)
+
+
+def test_a_new_engine_installed_between_volumes_stops_the_run(
+    rig: Any, tmp_path: Path, scope_mode: dict[str, Any]
+) -> None:
+    calls = {"n": 0}
+
+    def sleep(_s: float) -> None:
+        calls["n"] += 1
+        if calls["n"] == 2:
+            _break_engine(rig)  # the toggle swapped in another engine object
+
+    result = _run(rig, _plan(tmp_path), sleep=sleep)
+    assert result.status == "failed"
+    assert "not the light-sheet engine" in result.error
+    assert len(rig.core.mda_calls) == len(result.volumes)
     _assert_rig_restored(rig, result)
