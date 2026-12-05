@@ -1,16 +1,16 @@
-# Rig deploy: the desktop icon runs main (EPI and OPM) from the `rig` branch
+# Rig deploy: the desktop icon runs main (EPI and OPM) from the `rig-deploy` branch
 
 Written 2026-12-05 from read-only checks of the rig PC (`EEP230-OPM`) and a test run on its Micro-Manager. A merged PR is not a
 deploy: nothing here has been executed on the rig. Every step is marked **not run** unless it says otherwise. The user's word
-("deploy") is needed for every step on the rig and for every push to `rig`.
+("deploy") is needed for every step on the rig and for every push to `rig-deploy`.
 
 ## Decision
 
 - The rig runs ONE checkout, started from ONE desktop icon: `C:\Users\opm\Desktop\pymmcore gui.lnk`, which runs
   `wscript.exe C:\Users\opm\pymmcore-gui\pymmcore-gui\launch_gui.vbs`, then `launch_gui.ps1`, then `uv run python -m pymmcore_gui
   run --debug` in that checkout.
-- That checkout follows a dedicated branch `rig` on the fork (`bscott711/pymmcore-gui`). `launch_gui.ps1` runs `git pull
-  --ff-only` at every launch, so the branch it follows IS the deploy. `rig` moves only when the user says deploy; a merged PR
+- That checkout follows a dedicated branch `rig-deploy` on the fork (`bscott711/pymmcore-gui`). `launch_gui.ps1` runs `git pull
+  --ff-only` at every launch, so the branch it follows IS the deploy. `rig-deploy` moves only when the user says deploy; a merged PR
   never reaches the rig by itself (this is RIG-01 in `docs/ROADMAP.md`).
 - The alternative, following `main` directly, was not chosen: every merged PR would reach the rig at its next launch.
 - The command-line launch of the second checkout (`C:\Users\opm\pymmcore-gui\pymmcore-gui-tgled`, `uv run mmgui`, branch
@@ -32,13 +32,11 @@ deploy: nothing here has been executed on the rig. Every step is marked **not ru
 | Reach GitHub | `git ls-remote origin` from the rig works and shows main at `cd32de2` (the rig's own `origin/main` is stale at `81d7789` until a fetch). |
 | Rig tests | Suite run with the repository's own conftest and the other checkout's `.venv` site-packages (the two environments differ only in `peach_pit_plugin` and `pyserial`, which no test imports, so one environment was enough). `a950c72`: 997 passed, 3 failed, 2 skipped. main `cd32de2`: 1565 passed, 18 failed, 8 skipped. Details under "Test evidence". |
 
-## Name clash to resolve before the first deploy
+## Why the branch is not named `rig`
 
-The fork already has the branch `rig/opym-b9189d2` (tip `b927586`, an ancestor of main). Git cannot hold both `rig` and
-`rig/...`: `git push origin <sha>:refs/heads/rig` fails with "cannot lock ref" while it exists. Before the first deploy, on the
-user's word, delete that remote branch (`git push origin --delete rig/opym-b9189d2`; its commits stay in main's history), then `git fetch --prune origin` in every clone, because a stale `refs/remotes/origin/rig/opym-b9189d2` blocks `origin/rig` the same way (the rig's checkout has that remote-tracking ref and no local `rig/...` branch), or
-choose another branch name and change this page and the rig's tracking branch accordingly. **not run.** The `rig` branch has
-not been created.
+The fork has the branch `rig/opym-b9189d2` (tip `b927586`, an ancestor of main). Git cannot hold both `rig` and `rig/...`, so a
+branch named `rig` cannot be pushed while it exists. The user chose the name `rig-deploy` on 2026-12-05, and that old branch is
+left untouched. **not run.** The `rig-deploy` branch has not been created.
 
 ## Deploy (the user says deploy a named commit of main)
 
@@ -46,15 +44,15 @@ Check what the move brings before pushing: `git diff <current rig> <sha> -- uv.l
 other package change, and numpy and zarr must not move on the rig. A changed lock needs the sync in step 4 on the rig.
 
 1. On Argus, in a clean main checkout: `git fetch origin`, then
-   `git push origin <sha>:refs/heads/rig`. The push is refused unless it is a fast-forward; never add `--force`. **not run.**
+   `git push origin <sha>:refs/heads/rig-deploy`. The push is refused unless it is a fast-forward; never add `--force`. **not run.**
 2. On the rig, before touching anything (GUI closed, tests and backfill not running):
    - `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match "pymmcore_gui|mmgui" } | Select ProcessId,CommandLine`
      shows no GUI (VS Code formatter servers are always there; read the command lines). The GUI owns the hardware.
    - `git -C C:\Users\opm\pymmcore-gui\pymmcore-gui status --short` is empty and the branch is `feat/piezo-camera-only`.
    - `Get-ScheduledTaskInfo -TaskName opym-backfill-send` shows no run in progress. **not run.**
 3. First deploy only, in `C:\Users\opm\pymmcore-gui\pymmcore-gui`:
-   `git fetch --prune origin`, then `git switch -c rig --track origin/rig`. Check `git config branch.rig.merge` is
-   `refs/heads/rig` (that is what the launcher's bare `git pull --ff-only` follows) and `git log -1 --oneline` is `<sha>`.
+   `git fetch origin`, then `git switch -c rig-deploy --track origin/rig-deploy`. Check `git config branch.rig-deploy.merge` is
+   `refs/heads/rig-deploy` (that is what the launcher's bare `git pull --ff-only` follows) and `git log -1 --oneline` is `<sha>`.
    Later deploys need no rig step: the next icon launch pulls. **not run.**
 4. Sync the environment in the desktop session (`uv` fails over SSH with "untrusted mount point"):
    `uv sync --frozen --extra plugins` in the icon checkout. Without `--extra plugins`, `uv sync` makes the environment exact and
@@ -93,10 +91,10 @@ always), the backfill task and its files, the branch `feat/piezo-camera-only`.
   `galvo-calibration` entry point; if skipped, the plugin loader logs that plugin as failed to load and the app starts. **not run.**
 - Without any rig git work: start the other checkout from the command line as before (`cd
   C:\Users\opm\pymmcore-gui\pymmcore-gui-tgled; uv run mmgui`, still `a950c72`). **not run.**
-- A rollback that sticks for every launch of the icon: push a NEW commit on `rig` whose tree is the last good commit's. Rewinding
-  `rig` does not reach the rig: `git pull --ff-only` on a checkout that is ahead of the remote prints "Already up to date"
+- A rollback that sticks for every launch of the icon: push a NEW commit on `rig-deploy` whose tree is the last good commit's. Rewinding
+  `rig-deploy` does not reach the rig: `git pull --ff-only` on a checkout that is ahead of the remote prints "Already up to date"
   (checked in a scratch repository). On Argus:
-  `new=$(git commit-tree <good>^{tree} -p origin/rig -m "rollback rig to <good>")`, then `git push origin $new:refs/heads/rig`.
+  `new=$(git commit-tree <good>^{tree} -p origin/rig-deploy -m "rollback rig-deploy to <good>")`, then `git push origin $new:refs/heads/rig-deploy`.
   The commit has the good tree and descends from the tip, so it is a fast-forward (checked in a scratch repository, not on
   the fork). **not run.**
 
