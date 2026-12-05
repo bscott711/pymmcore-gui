@@ -300,7 +300,8 @@ class CalibrationRun:
     ``"failed"`` (``error`` says why). ``fit`` is the chosen camera's fit;
     ``per_camera`` maps every camera to its fit or the reason it failed.
     ``restore`` lists every restore step in order; ``restored_ok`` is True only
-    if all of them worked.
+    if all of them worked. ``reference_beads`` and ``matched_beads`` are the
+    bead counts of :class:`~.storage.AnalysisOutcome`.
     """
 
     plan: CalibrationPlan
@@ -317,6 +318,8 @@ class CalibrationRun:
     started_at: str = ""
     finished_at: str = ""
     warnings: list[str] = field(default_factory=list)
+    reference_beads: dict[str, int] = field(default_factory=dict)
+    matched_beads: dict[str, list[int]] = field(default_factory=dict)
 
 
 @dataclass
@@ -820,6 +823,8 @@ class CalibrationSequence:
         result.per_camera = outcome.per_camera
         result.camera = outcome.camera
         result.fit = outcome.fit
+        result.reference_beads = dict(outcome.reference_beads)
+        result.matched_beads = dict(outcome.matched_beads)
         if outcome.fit is not None:
             result.status = "completed"
             result.warnings.extend(outcome.fit.warnings)

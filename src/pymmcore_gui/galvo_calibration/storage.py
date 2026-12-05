@@ -218,13 +218,15 @@ class AnalysisOutcome:
     to the reason it failed. ``camera`` and ``fit`` are the chosen camera and its
     fit (``""`` and None if no camera gave one; ``error`` then says why).
     ``reference_beads`` is the bead count of each camera's reference ``kv``
-    projection (the automatic choice takes the most).
+    projection (the automatic choice takes the most); ``matched_beads`` the
+    beads matched in each later volume of a camera that fitted, in volume order.
     """
 
     camera: str = ""
     fit: CalibrationFit | None = None
     per_camera: dict[str, CalibrationFit | str] = field(default_factory=dict)
     reference_beads: dict[str, int] = field(default_factory=dict)
+    matched_beads: dict[str, list[int]] = field(default_factory=dict)
     error: str = ""
     deg_per_plane: float = float("nan")
     nominal_step_um: float = float("nan")
@@ -263,16 +265,18 @@ def analyze_projections(
     for cam in sorted(projections):
         vols = list(projections[cam])
         try:
-            out.per_camera[cam] = _fit_camera(
+            fit, matched = _fit_camera(
                 readbacks_um,
                 vols,
                 deg_per_plane=deg_per_plane,
                 nominal_step_um=nominal_step_um,
                 geometry=geom,
             )
+            out.per_camera[cam] = fit
             ref = vols[0]
             assert ref is not None
             out.reference_beads[cam] = len(find_beads(ref.kv))
+            out.matched_beads[cam] = matched
         except CalibrationError as e:
             out.per_camera[cam] = str(e)
         except Exception as e:  # numerical trouble is a failed fit, not a crash
@@ -308,7 +312,8 @@ def _fit_camera(
     deg_per_plane: float,
     nominal_step_um: float,
     geometry: Geometry,
-) -> CalibrationFit:
+) -> tuple[CalibrationFit, list[int]]:
+    """The fit of one camera and the beads matched in each later volume."""
     if not vols or vols[0] is None:
         raise CalibrationError("no reference volume")
     if len(vols) != len(readbacks_um):
@@ -330,13 +335,14 @@ def _fit_camera(
         except CalibrationError as e:
             raise CalibrationError(f"volume {i}: {e}") from e
     positions = [readbacks_um[i] for i in used]
-    return fit_calibration(
+    fit = fit_calibration(
         positions,
         shifts,
         deg_per_plane=deg_per_plane,
         nominal_step_um=nominal_step_um,
         geometry=geometry,
     )
+    return fit, [int(s.n_beads) for s in shifts]
 
 
 def result_json(
@@ -358,6 +364,7 @@ def result_json(
         "deg_per_plane": outcome.deg_per_plane,
         "nominal_step_um": outcome.nominal_step_um,
         "reference_beads": dict(outcome.reference_beads),
+        "matched_beads": {c: list(n) for c, n in outcome.matched_beads.items()},
         "fit": None if outcome.fit is None else to_json_dict(outcome.fit),
         "per_camera": per_camera,
     }
@@ -430,6 +437,7 @@ class RunAnalysis:
     ``error`` saying why. ``missing`` lists, in plain sentences, what the folder
     lacks against its plan (volumes not measured, files absent, no result or
     restore report); ``run_status`` is the status stored in ``run.json``.
+    ``reference_beads`` and ``matched_beads`` are as in :class:`AnalysisOutcome`.
     """
 
     run_dir: Path
@@ -445,6 +453,8 @@ class RunAnalysis:
     run_status: str = ""
     missing: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
+    reference_beads: dict[str, int] = field(default_factory=dict)
+    matched_beads: dict[str, list[int]] = field(default_factory=dict)
 
 
 def deg_per_plane_of(galvo_record: Mapping[str, Any]) -> float:
@@ -540,6 +550,8 @@ def analyze_run_folder(
     out.camera = outcome.camera
     out.fit = outcome.fit
     out.error = outcome.error
+    out.reference_beads = dict(outcome.reference_beads)
+    out.matched_beads = dict(outcome.matched_beads)
     out.status = "completed" if outcome.fit is not None else "failed"
     if outcome.fit is not None:
         out.warnings.extend(outcome.fit.warnings)

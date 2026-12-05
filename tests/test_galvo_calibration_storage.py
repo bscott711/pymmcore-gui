@@ -169,6 +169,34 @@ def test_result_json_round_trips_the_fit(tmp_path: Path) -> None:
     assert data["camera"] == "Camera 1/A"
 
 
+def test_bead_counts_reach_the_analysis_and_result_json(tmp_path: Path) -> None:
+    """``reference_beads`` and ``matched_beads`` (for the panel) are carried."""
+    run_dir = _write_folder(tmp_path / "run")
+    res = storage.analyze_run_folder(run_dir)
+    assert res.fit is not None
+    cam = "Camera 1/A"
+    assert res.reference_beads[cam] > 0
+    assert len(res.matched_beads[cam]) == len(OFFSETS) - 1  # the later volumes
+    assert all(0 < n <= res.reference_beads[cam] for n in res.matched_beads[cam])
+    assert res.fit.n_volumes == len(OFFSETS)
+
+    outcome = storage.AnalysisOutcome(
+        camera=res.camera,
+        fit=res.fit,
+        per_camera=dict(res.per_camera),
+        reference_beads=dict(res.reference_beads),
+        matched_beads=dict(res.matched_beads),
+    )
+    data = json.loads(json.dumps(storage.result_json(outcome, status="completed")))
+    assert data["reference_beads"] == res.reference_beads
+    assert data["matched_beads"] == res.matched_beads
+
+    # a camera that did not fit has no counts
+    bad = storage.AnalysisOutcome(error="nothing")
+    again = json.loads(json.dumps(storage.result_json(bad, status="failed")))
+    assert again["matched_beads"] == {}
+
+
 # --------------------------------------------------------------------------- #
 # loading and re-analysis
 # --------------------------------------------------------------------------- #
