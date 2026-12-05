@@ -178,6 +178,8 @@ class _RunOutcomeRelay(QObject):
 # How long after a run ends in an error to wait for its exception to reach the
 # notifications; if none did, the window shows a notice of its own.
 _ERRORED_RUN_NOTICE_DELAY_MS = 2000
+# How long to wait for a run thread that is still flushing before saying so anyway.
+_ERRORED_RUN_MAX_WAIT_MS = 60_000
 
 
 _ARGUS_STATE_TEXT = {
@@ -1171,10 +1173,18 @@ class MicroManagerGUI(QMainWindow):
     def _notify_errored_run_if_unreported(self) -> None:
         """Show a sticky notice if a run ended in an error and nothing else said so."""
         thread = self._errored_run_thread
-        if thread is not None and thread.is_alive():
-            # Still flushing its writers: its exception has not left the thread yet.
-            self._errored_run_timer.start()
-            return
+        if thread is not None:
+            waited_ms = (time.monotonic() - self._errored_run_t) * 1000
+            if thread.is_alive() and waited_ms < _ERRORED_RUN_MAX_WAIT_MS:
+                # Still flushing its writers: its exception has not left the thread.
+                self._errored_run_timer.start()
+                return
+            self._errored_run_thread = None
+            if not thread.is_alive():
+                # The thread queued its exception before it ended; let the event
+                # loop deliver it before deciding (one more turn of the timer).
+                self._errored_run_timer.start()
+                return
         if self._last_sticky_error_t >= self._errored_run_t:
             return  # the run's exception already got a sticky notice
         self._notification_manager.show_error_message(

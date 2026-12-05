@@ -30,6 +30,7 @@ from pymmcore_gui._mmcore_shutdown import _LAST_MDA_THREAD_ATTR
 from pymmcore_gui._notification_manager import NotificationManager
 from pymmcore_gui._qt.QtWidgets import QApplication, QWidget
 from pymmcore_gui.actions import WidgetAction
+from pymmcore_gui.epi._engine import EpiSequenceRefused
 from pymmcore_gui.widgets._exception_log import ExceptionLog
 from pymmcore_gui.widgets.image_preview._preview_base import ImagePreviewBase
 
@@ -238,6 +239,62 @@ def test_errored_run_whose_thread_is_still_flushing_gets_one_notice(
     assert "late failure" in note.message
 
 
+def test_errored_run_whose_thread_never_finishes_still_gets_one_notice(
+    win: _main_window.MicroManagerGUI,
+    core: CMMCorePlus,
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hung flush must not leave an errored run without a sticky notice."""
+    monkeypatch.setattr(_main_window, "_ERRORED_RUN_MAX_WAIT_MS", _DELAY_MS * 4)
+    monkeypatch.setattr(threading, "excepthook", _exceptions._threading_hook)
+    release = threading.Event()
+
+    def _flush_then_raise() -> None:
+        release.wait(timeout=10)
+        raise RuntimeError("late failure")
+
+    thread = threading.Thread(target=_flush_then_raise)
+    setattr(core, _LAST_MDA_THREAD_ATTR, thread)
+    thread.start()
+    try:
+        _finish_run(core, FinishReason.ERRORED)
+        qtbot.waitUntil(lambda: bool(win.nm.notifications()), timeout=2000)
+        qtbot.wait(_DELAY_MS * 4)  # no second generic notice while it still hangs
+        assert thread.is_alive()
+        (note,) = win.nm.notifications()
+        assert note.sticky is True
+        assert "ended with an error" in note.message
+    finally:
+        release.set()
+        thread.join(timeout=5)
+    # the exception, once it leaves the thread, is reported as well
+    qtbot.waitUntil(lambda: len(win.nm.notifications()) == 2, timeout=2000)
+    assert "late failure" in win.nm.notifications()[-1].message
+
+
+def test_fallback_waits_one_more_turn_after_the_thread_ends(
+    win: _main_window.MicroManagerGUI, core: CMMCorePlus
+) -> None:
+    """The ended thread's exception may still be queued: do not decide yet."""
+    thread = threading.Thread(target=lambda: None)
+    thread.start()
+    thread.join(timeout=5)
+    setattr(core, _LAST_MDA_THREAD_ATTR, thread)
+    win._on_run_finished("errored", time.time(), time.monotonic())
+    win._errored_run_timer.stop()
+
+    win._notify_errored_run_if_unreported()  # the thread is seen dead
+    assert win.nm.notifications() == (), "decided before the queued exception"
+    assert win._errored_run_timer.isActive()
+
+    win._errored_run_timer.stop()
+    win._notify_errored_run_if_unreported()  # the next turn, still no exception
+    (note,) = win.nm.notifications()
+    assert note.sticky is True
+    assert "ended with an error" in note.message
+
+
 class _Engine:
     """An engine that fails in ``exec_event`` (or does not)."""
 
@@ -316,6 +373,32 @@ def test_real_errored_run_with_slow_writer_gives_one_notice(
 
     (note,) = win.nm.notifications()
     assert note.message == "Acquisition ended with an error: exec kaput"
+
+
+class _RefusingEngine(_Engine):
+    """Fails in ``setup_sequence`` like the EPI engine does for a refused sequence."""
+
+    def setup_sequence(self, sequence: MDASequence) -> None:
+        raise EpiSequenceRefused("The EPI engine only runs in EPI mode.")
+
+
+def test_real_run_refused_by_the_epi_engine_gives_one_sticky_notice(
+    win: _main_window.MicroManagerGUI,
+    core: CMMCorePlus,
+    qtbot: QtBot,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The EPI engine runs on the same runner, so its failures take the same path."""
+    monkeypatch.setattr(threading, "excepthook", _exceptions._threading_hook)
+    core.mda.set_engine(_RefusingEngine(fail=False))
+    _run_real(win, core, qtbot)
+
+    (note,) = win.nm.notifications()
+    assert note.sticky is True
+    assert note.message == (
+        "Acquisition ended with an error: The EPI engine only runs in EPI mode."
+    )
+    assert win._last_run_label.text().startswith("Last run: ERRORED at ")
 
 
 def test_real_healthy_run_shows_only_the_label(
