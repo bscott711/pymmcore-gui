@@ -20,8 +20,8 @@ conflict with it.
 
 | # | Item | Scope | Class | Depends on | State (2026-12-04) |
 |---|---|---|---|---|---|
-| 1 | Lasers cannot stay on outside a volume | S | safe | none | in progress |
-| 2 | Teardown always finishes | S | safe | Part A PR #69 (merged 2026-12-04) | open |
+| 1 | Lasers cannot stay on outside a volume | S | safe | none | done (PR #71) |
+| 2 | Teardown always finishes | S | safe | Part A PR #69 (merged 2026-12-04) | done (PR #72) |
 | 3 | Shutdown order and worker death reporting | M | safe | none | open |
 | 4 | Stream sender liveness | M | safe | none | in progress |
 | 5 | Settings cannot be lost or crash startup | S | safe | Part A PR #69 (merged 2026-12-04) | open |
@@ -48,6 +48,7 @@ conflict with it.
   volumes (561, gated per volume, loses the rest of the current one).
 - Class: safe. Disabling the Snap button during a run is the user's (GUI-01 under "Needs the user's word").
 - Depends on: none.
+- Done: PR #71 (2026-12-04). Tests: `tests/test_live_snap_lasers.py`, `tests/test_crisp_snap_provider.py`.
 
 ## 2. Teardown always finishes
 
@@ -60,6 +61,9 @@ conflict with it.
   MDA runs. ACQ-11: a setup failure before step 3 makes teardown restore autoshutter to the previous run's value.
 - Class: safe.
 - Depends on: Part A PR #69 (merged 2026-12-04). Files: `asi_z_stack/engine.py`, `tests/test_asi_zstack_engine.py`.
+- Done: PR #72 (2026-12-04). Tests: `tests/test_asi_zstack_engine.py` (teardown tests).
+- Left for the user / the rig: the laser close still comes after the galvo steps (lasers first changes the healthy
+  order), and `ASIStationaryTriggerEngine.teardown_sequence` keeps the old structure.
 
 ## 3. Shutdown order and worker death reporting
 

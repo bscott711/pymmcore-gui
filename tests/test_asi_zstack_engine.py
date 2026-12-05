@@ -34,6 +34,7 @@ from pymmcore_gui.asi_z_stack.engine import (
     ASISPIMEngine,
     ASIStationaryTriggerEngine,
     _ASITriggerEngineBase,
+    _VolumeRecord,
 )
 from pymmcore_gui.asi_z_stack.slice_calibration import (
     UNKNOWN_SLICE_METHOD,
@@ -2174,3 +2175,360 @@ def test_setup_sequence_dead_pool_generic_error_propagates(
         engine.setup_sequence(useq.MDASequence())
 
     core.setProperty.assert_not_called()
+
+
+# --- teardown_sequence always finishes ---
+
+_PIEZO = "PiezoStage:P:34"
+_CRISP = "CRISPAFocus:P:34"
+
+
+class _TeardownRig:
+    """A set-up ASISPIMEngine whose teardown calls land in one ordered log."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        core, engine = _setup_spim_engine(monkeypatch)
+        core.getLoadedDevices.return_value = [_GALVO, _PIEZO, _CRISP]
+        core.getAutoShutter.return_value = False  # not the constructor's True
+        core.getPosition.return_value = 10.0
+        core.getGalvoPosition.return_value = (0.05, 0.1234)
+        self.seq = useq.MDASequence(z_plan=useq.ZAboveBelow(above=10, below=0, step=1))
+        engine.setup_sequence(self.seq)
+        engine._volume_records = [
+            _VolumeRecord({"t": 0}, 10.0, None, None, None, piezo_after=10.1),
+            _VolumeRecord({"t": 1}, 10.2, None, None, None, piezo_after=10.4),
+        ]
+        engine._galvo_timing_before = {"SPIMDelayBeforeCamera(ms)": "0.5000"}
+        core.getPosition.return_value = 10.5  # the piezo moved during the run
+
+        self.core = core
+        self.engine = engine
+        self.clock = MagicMock()
+        self.lasers = MagicMock()
+        self.sleep = MagicMock()
+        self.svc = MagicMock()
+        self.report = MagicMock()
+        self.rec = MagicMock()
+        self.rec.attach_mock(core, "core")
+        self.rec.attach_mock(self.clock, "set_plogic_evaluation_clock")
+        self.rec.attach_mock(self.lasers, "close_all_lasers")
+        self.rec.attach_mock(self.sleep, "sleep")
+        self.rec.attach_mock(self.svc, "svc")
+        monkeypatch.setattr(engine_module, "set_plogic_evaluation_clock", self.clock)
+        monkeypatch.setattr(engine_module, "close_all_lasers", self.lasers)
+        monkeypatch.setattr(time, "sleep", self.sleep)
+        monkeypatch.setattr(
+            "pymmcore_gui.asi_z_stack.engine.CameraWorkerService.get_active",
+            MagicMock(return_value=self.svc),
+        )
+        monkeypatch.setattr(engine_module, "report_background_exception", self.report)
+
+
+#: Every call a healthy teardown makes, in order, recorded from the code before
+#: the steps were guarded. Guarding must not change a single one.
+_HEALTHY_TEARDOWN_CALLS = [
+    call.core.getLoadedDevices(),
+    call.core.getPosition(_PIEZO),
+    call.core.getLoadedDevices(),
+    call.core.getProperty(_CRISP, "CRISP State"),
+    call.set_plogic_evaluation_clock("TigerCommHub", running=False),
+    call.core.getLoadedDevices(),
+    call.core.setProperty(_GALVO, "SPIMState", "Idle"),
+    call.core.setProperty(_GALVO, "SingleAxisYOffset(deg)", "0.1234"),
+    call.core.setProperty(_GALVO, "SingleAxisYAmplitude(deg)", "0.1234"),
+    call.core.setProperty(_GALVO, "SingleAxisXOffset(deg)", "0.1234"),
+    call.core.setProperty(_GALVO, "SingleAxisXAmplitude(deg)", "0.1234"),
+    call.core.getGalvoPosition(_GALVO),
+    call.core.setGalvoPosition(_GALVO, 0.05, 0.1234),
+    call.core.getGalvoPosition(_GALVO),
+    call.core.getProperty(_GALVO, "SPIMDelayBeforeCamera(ms)"),
+    call.core.setProperty(_GALVO, "SPIMDelayBeforeCamera(ms)", "0.5000"),
+    call.close_all_lasers(),
+    call.sleep(0.1),
+    call.core.setAutoShutter(False),
+    call.svc.release_from_mda(),
+]
+
+_HEALTHY_TEARDOWN_LOGS = [
+    ("INFO", "--- SEQUENCE FINISHED: Cleaning up hardware ---"),
+    (
+        "WARNING",
+        "Piezo (PiezoStage:P:34) moved +0.500 um during acquisition: 10.000 -> "
+        "10.500. CRISP is not locked; this engine never commands the piezo -- "
+        "check the joystick wheel and whether the ASI SPIM state machine is "
+        "auto-homing it.",
+    ),
+    (
+        "INFO",
+        "Drift summary over 2 volumes: piezo start 10.000 -> last 10.400 um (net "
+        "+0.400 um; range 10.000..10.200); largest move within one volume "
+        "+0.200 um.",
+    ),
+    (
+        "INFO",
+        "Restored pre-MDA galvo SingleAxisYOffset(deg)=0.1234, "
+        "SingleAxisYAmplitude(deg)=0.1234, SingleAxisXOffset(deg)=0.1234, "
+        "SingleAxisXAmplitude(deg)=0.1234",
+    ),
+    ("INFO", "setGalvoPosition('Scanner:AB:33', x=0.0500, y=0.1234)"),
+    ("INFO", "Galvo 'Scanner:AB:33' readback: x=0.0500, y=0.1234"),
+    ("INFO", "Galvo timing restored after All Rows: SPIMDelayBeforeCamera(ms)=0.5000"),
+    ("INFO", "--- Hardware cleanup complete ---"),
+]
+
+
+def _boom(*_args: object, **_kwargs: object) -> None:
+    raise RuntimeError("serial timeout")
+
+
+def _fail_set_property(core: MagicMock, prop: str) -> None:
+    """Make ``core.setProperty`` raise for the galvo's ``prop`` only."""
+
+    def set_property(dev: str, p: str, value: str) -> None:
+        if (dev, p) == (_GALVO, prop):
+            raise RuntimeError(f"serial timeout writing {prop}={value}")
+
+    core.setProperty.side_effect = set_property
+
+
+def _fail_third_device_list(core: MagicMock) -> None:
+    """Only the galvo check (the third ``getLoadedDevices``) raises."""
+    devices = list(core.getLoadedDevices.return_value)
+    count = {"n": 0}
+
+    def loaded() -> list[str]:
+        count["n"] += 1
+        if count["n"] == 3:
+            raise RuntimeError("serial timeout listing devices")
+        return devices
+
+    core.getLoadedDevices.side_effect = loaded
+
+
+def _break_step(rig: _TeardownRig, mp: pytest.MonkeyPatch, step: str) -> None:
+    core, engine = rig.core, rig.engine
+    if step == "piezo check":
+        core.getPosition.side_effect = _boom
+    elif step == "drift summary":
+        mp.setattr(engine, "_log_drift_summary", _boom)
+    elif step == "PLogic clock off (PM E=0)":
+        rig.clock.side_effect = _boom
+    elif step == "galvo device check":
+        _fail_third_device_list(core)
+    elif step == "SPIMState=Idle":
+        _fail_set_property(core, "SPIMState")
+    elif step == "galvo sweep restore":
+        _fail_set_property(core, "SingleAxisYOffset(deg)")
+    elif step == "galvo Live offset":
+        mp.setattr(engine, "_return_galvo_to_live_offset", _boom)
+    elif step == "galvo timing restore":
+        _fail_set_property(core, "SPIMDelayBeforeCamera(ms)")
+    elif step == "close lasers":
+        rig.lasers.side_effect = _boom
+    elif step == "autoshutter restore":
+        core.setAutoShutter.side_effect = _boom
+    elif step == "camera worker release":
+        mp.setattr(engine, "_reclaim_from_workers", _boom)
+    else:  # pragma: no cover
+        raise AssertionError(step)
+
+
+_GALVO_STEPS = (
+    "SPIMState=Idle",
+    "galvo sweep restore",
+    "galvo Live offset",
+    "galvo timing restore",
+)
+_TEARDOWN_STEPS = (
+    "piezo check",
+    "drift summary",
+    "PLogic clock off (PM E=0)",
+    "galvo device check",
+    *_GALVO_STEPS,
+    "close lasers",
+    "autoshutter restore",
+    "camera worker release",
+)
+
+
+def _steps_that_ran(rig: _TeardownRig, logs: list[str]) -> list[str]:
+    """Each step whose own effect is visible, in the order the calls were made."""
+    markers = {
+        "piezo check": call.core.getProperty(_CRISP, "CRISP State"),
+        "PLogic clock off (PM E=0)": call.set_plogic_evaluation_clock(
+            "TigerCommHub", running=False
+        ),
+        "SPIMState=Idle": call.core.setProperty(_GALVO, "SPIMState", "Idle"),
+        "galvo sweep restore": call.core.setProperty(
+            _GALVO, "SingleAxisXAmplitude(deg)", "0.1234"
+        ),
+        "galvo Live offset": call.core.setGalvoPosition(_GALVO, 0.05, 0.1234),
+        "galvo timing restore": call.core.setProperty(
+            _GALVO, "SPIMDelayBeforeCamera(ms)", "0.5000"
+        ),
+        "close lasers": call.close_all_lasers(),
+        "autoshutter restore": call.core.setAutoShutter(False),
+        "camera worker release": call.svc.release_from_mda(),
+    }
+    calls = rig.rec.mock_calls
+    ran = sorted(
+        (calls.index(marker), name)
+        for name, marker in markers.items()
+        if marker in calls
+    )
+    names = [name for _, name in ran]
+    if any(m.startswith("Drift summary") for m in logs):
+        names.insert(names.index("PLogic clock off (PM E=0)"), "drift summary")
+    return names
+
+
+def test_healthy_teardown_makes_the_same_calls_in_the_same_order(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    rig = _TeardownRig(monkeypatch)
+    caplog.clear()
+
+    with caplog.at_level(logging.DEBUG, logger="pymmcore_gui.asi_z_stack"):
+        rig.engine.teardown_sequence(rig.seq)
+
+    assert rig.rec.mock_calls == _HEALTHY_TEARDOWN_CALLS
+    assert [(r.levelname, r.getMessage()) for r in caplog.records] == (
+        _HEALTHY_TEARDOWN_LOGS
+    )
+    rig.report.assert_not_called()
+
+
+@pytest.mark.parametrize("failing", _TEARDOWN_STEPS)
+def test_a_failing_teardown_step_never_skips_the_others(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture, failing: str
+) -> None:
+    rig = _TeardownRig(monkeypatch)
+    _break_step(rig, monkeypatch, failing)
+    caplog.clear()
+
+    with caplog.at_level(logging.DEBUG, logger="pymmcore_gui.asi_z_stack"):
+        rig.engine.teardown_sequence(rig.seq)  # must not raise
+
+    logs = [r.getMessage() for r in caplog.records]
+    skipped = set(_GALVO_STEPS) if failing == "galvo device check" else set()
+    expected = [s for s in _TEARDOWN_STEPS if s not in skipped | {failing}]
+    if "galvo device check" in expected:
+        expected.remove("galvo device check")  # no effect of its own to observe
+    ran = [s for s in _steps_that_ran(rig, logs) if s != failing]
+    assert ran == expected
+    assert logs[-1] == "--- Hardware cleanup complete ---"
+
+    errors = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert len(errors) == 1
+    assert f"'{failing}'" in errors[0].getMessage()
+    assert errors[0].exc_info is not None  # the traceback is in the log
+
+    rig.report.assert_called_once()
+    err, context = rig.report.call_args.args
+    assert context == "MDA teardown"
+    assert failing in str(err)
+    assert getattr(err, "persistent_notice", False) is True
+    assert isinstance(err.__cause__, RuntimeError)
+
+
+def test_teardown_closes_lasers_and_releases_workers_when_the_piezo_read_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first step failing used to skip everything, the laser net included."""
+    rig = _TeardownRig(monkeypatch)
+    rig.core.getPosition.side_effect = _boom
+
+    rig.engine.teardown_sequence(rig.seq)
+
+    rig.lasers.assert_called_once_with()
+    rig.svc.release_from_mda.assert_called_once_with()
+    assert rig.engine._worker_pool is None
+
+
+def test_several_failing_teardown_steps_are_reported_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = _TeardownRig(monkeypatch)
+    rig.core.getPosition.side_effect = _boom
+    rig.lasers.side_effect = _boom
+
+    rig.engine.teardown_sequence(rig.seq)
+
+    rig.report.assert_called_once()
+    message = str(rig.report.call_args.args[0])
+    assert "piezo check" in message
+    assert "close lasers" in message
+    rig.svc.release_from_mda.assert_called_once_with()
+
+
+def test_a_failing_report_never_raises_out_of_teardown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = _TeardownRig(monkeypatch)
+    rig.core.getPosition.side_effect = _boom
+    rig.report.side_effect = _boom
+
+    rig.engine.teardown_sequence(rig.seq)
+
+    rig.report.assert_called_once()
+
+
+def test_teardown_restores_the_autoshutter_this_run_captured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rig = _TeardownRig(monkeypatch)  # setup read autoshutter False
+    rig.core.setAutoShutter.reset_mock()  # drop setup's own setAutoShutter(False)
+
+    rig.engine.teardown_sequence(rig.seq)
+
+    rig.core.setAutoShutter.assert_called_once_with(False)
+
+
+def test_setup_failing_before_the_capture_leaves_autoshutter_alone(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A run whose setup failed early must not reuse the last run's value."""
+    rig = _TeardownRig(monkeypatch)  # run 1 captured False
+    rig.engine.teardown_sequence(rig.seq)
+    rig.core.setAutoShutter.reset_mock()
+    rig.svc.check_workers_alive.side_effect = WorkerDiedError("Camera-1", -1)
+
+    with pytest.raises(WorkerDiedError):
+        rig.engine.setup_sequence(rig.seq)  # run 2 fails before the capture
+    with caplog.at_level(logging.DEBUG, logger="pymmcore_gui.asi_z_stack"):
+        rig.engine.teardown_sequence(rig.seq)
+
+    rig.core.setAutoShutter.assert_not_called()
+    assert any(
+        r.levelno == logging.DEBUG and "Autoshutter left as is" in r.getMessage()
+        for r in caplog.records
+    )
+    rig.report.assert_not_called()
+
+
+def test_runner_emits_sequence_finished_when_a_teardown_step_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real MDARunner: SPIMState=Idle failing no longer hides the finish.
+
+    Before, the exception left ``_finish_run`` early, so no store was
+    finalized and the camera workers stayed claimed.
+    """
+    from pymmcore_plus.mda import MDARunner
+
+    rig = _TeardownRig(monkeypatch)
+    rig.svc.last_known_exposure_ms = 10.0
+    rig.svc.geometry = None  # buffer check reads the core's 2x2 frame
+    _fail_set_property(rig.core, "SPIMState")
+    runner = MDARunner()
+    runner.set_engine(rig.engine)
+    finished: list[object] = []
+    runner.events.sequenceFinished.connect(finished.append)
+
+    runner.run(iter([]))  # setup and teardown only, no events
+
+    assert len(finished) == 1
+    rig.lasers.assert_called_once_with()
+    rig.svc.release_from_mda.assert_called_once_with()
+    rig.report.assert_called_once()
+    assert "SPIMState=Idle" in str(rig.report.call_args.args[0])
