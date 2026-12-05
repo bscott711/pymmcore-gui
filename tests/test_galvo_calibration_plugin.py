@@ -122,6 +122,7 @@ def test_loader_installs_into_the_plugins_menu_once(
     _plugins.load_plugins(win)  # twice: still one entry
     win.get_action.assert_called_with(ACTION_KEY)
     assert len(menu.added) == 1
+    win.post_startup_notice.assert_not_called()
     win.nm.show_warning_message.assert_not_called()
     assert WidgetActionInfo.for_key(ACTION_KEY).text == ACTION_TEXT
 
@@ -159,7 +160,7 @@ def test_a_broken_install_is_reported_and_the_next_plugin_still_loads(
     _plugins.load_plugins(win)
     boom.assert_called_once_with(win)
     good.assert_called_once_with(win)
-    msgs = [c.args[0] for c in win.nm.show_warning_message.call_args_list]
+    msgs = [c.args[0] for c in win.post_startup_notice.call_args_list]
     assert len(msgs) == 1
     assert "galvo-calibration" in msgs[0]
     assert "boom" in msgs[0]
@@ -180,6 +181,7 @@ def test_install_touches_no_hardware_and_starts_no_thread(
     _plugins.load_plugins(win)
     assert threading.active_count() == before_threads
     assert len(menu.added) == 1
+    win.post_startup_notice.assert_not_called()
     win.nm.show_warning_message.assert_not_called()
 
 
@@ -212,7 +214,7 @@ def test_real_window_loads_the_plugin_once_and_builds_the_panel(
 
     win = real_window
     warnings: list[str] = []
-    monkeypatch.setattr(win.nm, "show_warning_message", warnings.append)
+    monkeypatch.setattr(win, "post_startup_notice", warnings.append)
     _patch_eps(monkeypatch, [FakeEP("galvo-calibration", install)])
     _plugins.load_plugins(win)
     _plugins.load_plugins(win)
