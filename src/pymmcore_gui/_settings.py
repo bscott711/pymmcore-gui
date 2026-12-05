@@ -1,4 +1,6 @@
 import json
+import math
+import numbers
 import os
 import threading
 import warnings
@@ -11,10 +13,13 @@ from platformdirs import user_data_dir
 from pydantic import (
     Base64Bytes,
     BaseModel,
+    ConfigDict,
     Field,
+    SerializerFunctionWrapHandler,
     TypeAdapter,
     ValidationError,
     WrapSerializer,
+    model_serializer,
     model_validator,
 )
 from pydantic.fields import FieldInfo
@@ -115,7 +120,16 @@ def _good_data_only(
             field = model_fields[key]
             annotation = field.annotation
             if isinstance(annotation, type) and issubclass(annotation, BaseModel):
-                cleaned[key] = _good_data_only(annotation, value, warn=warn)
+                if isinstance(value, dict):
+                    cleaned[key] = _good_data_only(annotation, value, warn=warn)
+                elif warn:
+                    # null, a number, a list...: the section keeps its defaults
+                    warnings.warn(
+                        f"Could not validate key {key!r} from settings file: "
+                        f"expected an object, got {value!r}",
+                        RuntimeWarning,
+                        stacklevel=2,
+                    )
             else:
                 try:
                     TypeAdapter(field.annotation).validate_python(value)
@@ -476,6 +490,120 @@ class SpimTimingSettingsV1(BaseMMSettings):
     readout + exposure instead of 2 x readout + exposure."""
 
 
+NOMINAL_SLICE_SLOPE_UM_PER_DEG = 100.0
+"""Nominal galvo slice slope, in um of sample z per degree of mirror angle. The
+only place this number is written down; every use reads the setting."""
+
+SLICE_SLOPE_PLAUSIBLE_FACTOR = 3.0
+"""A slice slope is plausible only within this factor of the nominal one (both
+ways). This rig's slopes have ranged from 48.39 to 100 um/deg; the window catches
+unit slips such as 9.073 or 1.0."""
+
+NOMINAL_SLICE_METHOD = "nominal, never measured"
+"""``SliceCalibrationV1.method`` of the nominal (never measured) record."""
+
+
+def plausible_slice_slope(value: object) -> float | None:
+    """Return *value* as a float if it is a plausible slice slope, else None.
+
+    Plausible: a real number (``int``, ``float``, numpy scalars; not ``bool``),
+    finite, and within ``SLICE_SLOPE_PLAUSIBLE_FACTOR`` of the nominal slope.
+    Never raises (an ``int`` too large for a float is not plausible).
+    """
+    if not isinstance(value, numbers.Real) or isinstance(value, bool):
+        return None
+    try:
+        slope = float(value)
+    except (OverflowError, ValueError, TypeError):
+        return None
+    lo = NOMINAL_SLICE_SLOPE_UM_PER_DEG / SLICE_SLOPE_PLAUSIBLE_FACTOR
+    hi = NOMINAL_SLICE_SLOPE_UM_PER_DEG * SLICE_SLOPE_PLAUSIBLE_FACTOR
+    if math.isfinite(slope) and lo <= slope <= hi:
+        return slope
+    return None
+
+
+class SliceCalibrationV1(BaseModel):
+    """The galvo slice slope and where it came from.
+
+    The slope is in um of sample z per degree of mirror angle.
+
+    A plain model, not a ``BaseSettings`` like the other sections: this record
+    sets hardware, so no environment variable may supply any of its fields.
+
+    Read through ``pymmcore_gui.asi_z_stack.slice_calibration``, which validates
+    the value (a stored slope that is not plausible degrades to the nominal one)
+    and records it with every acquisition.
+
+    The provenance (every field but the slope) never outlives its slope: when
+    any of it is set, the slope is always written out, even if it equals the
+    nominal value, and a record that has provenance but no slope (the key was
+    missing or ``null``, e.g. dropped as unreadable by the settings reader, or a
+    NaN that was written as ``null``) loads as the complete nominal record.
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    slope_um_per_deg: float = NOMINAL_SLICE_SLOPE_UM_PER_DEG
+    """Slice slope in um per degree. Plain float: range constraints do not survive
+    the tolerant settings reader, so the accessor validates it."""
+    uncertainty_um_per_deg: float | None = None
+    """Uncertainty of the slope in um per degree; ``None`` if unknown."""
+    measured_at: str = ""
+    """ISO 8601 time of the measurement; empty if never measured."""
+    method: str = NOMINAL_SLICE_METHOD
+    """How the slope was obtained."""
+    sample: str = ""
+    """What was imaged for the measurement."""
+    raw_data_path: str = ""
+    """Folder holding the raw measurement data."""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _no_provenance_without_slope(cls, data: Any) -> Any:
+        """Load a record that has provenance but no slope as the nominal one."""
+        if not isinstance(data, dict):
+            return data
+        if data.get("slope_um_per_deg") is not None:
+            return data
+        provenance = {
+            k: v
+            for k, v in data.items()
+            if k in cls.model_fields
+            and k != "slope_um_per_deg"
+            and v != cls.model_fields[k].default
+        }
+        if not provenance:
+            return data
+        warnings.warn(
+            "The galvo slice calibration has no slope but has provenance "
+            f"{provenance!r}; using the nominal record instead",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+        return {}
+
+    @model_serializer(mode="wrap")
+    def _keep_slope_with_provenance(
+        self, handler: SerializerFunctionWrapHandler
+    ) -> dict[str, Any]:
+        """Keep the slope whenever any other field is set (``exclude_defaults``).
+
+        Otherwise a measured slope equal to the nominal one would be written
+        without its key, indistinguishable from a slope dropped at load. A fully
+        nominal record still writes nothing.
+        """
+        data: dict[str, Any] = handler(self)
+        has_provenance = any(
+            getattr(self, name) != field.default
+            for name, field in type(self).model_fields.items()
+            if name != "slope_um_per_deg"
+        )
+        if has_provenance and "slope_um_per_deg" not in data:
+            data = {"slope_um_per_deg": self.slope_um_per_deg, **data}
+        return data
+
+
 class GalvoSettingsV1(BaseMMSettings):
     """SPIM galvo settings that must survive restarts and power cycles.
 
@@ -486,9 +614,11 @@ class GalvoSettingsV1(BaseMMSettings):
 
     live_offset_deg: float = -0.26
     """SPIM galvo Live offset in degrees, the card's ``SingleAxisYOffset(deg)``.
-    -0.26 deg is -26 um at 100 um/deg. Stored in degrees so the mirror angle is
-    reproduced exactly even if the slope calibration changes. Re-applied (property
-    write plus static mirror move) on every config load."""
+    -0.26 deg is -26 um at the nominal slope. Stored in degrees so the mirror
+    angle is reproduced exactly even if the slope calibration changes. Re-applied
+    (property write plus static mirror move) on every config load."""
+    slice_calibration: SliceCalibrationV1 = Field(default_factory=SliceCalibrationV1)
+    """Galvo slice slope with its provenance."""
 
 
 class SnapshotSettingsV1(BaseMMSettings):

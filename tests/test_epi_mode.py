@@ -752,9 +752,9 @@ def test_galvo_offset_unchanged_in_opm(
 
 
 def _action(window: object | None = None) -> SimpleNamespace:
-    return SimpleNamespace(
-        mmc=MagicMock(), setChecked=MagicMock(), parent=lambda: window
-    )
+    mmc = MagicMock()
+    mmc.mda.is_running.return_value = False  # a bare mock is truthy: "MDA running"
+    return SimpleNamespace(mmc=mmc, setChecked=MagicMock(), parent=lambda: window)
 
 
 def test_snap_in_epi_without_an_orca_service_is_refused_and_never_uses_opm(
@@ -832,9 +832,12 @@ def test_crispy_snap_unchanged_in_opm(
 ) -> None:
     svc = MagicMock()
     svc.snap.return_value = {"Camera-1": object()}
+    svc.state = CameraWorkerServiceState.IDLE
     monkeypatch.setattr(CameraWorkerService, "get_active", lambda: svc)
     set_active_controller(_OpmCtrl())
-    assert _crisp_widget.snap_for_crispy(MagicMock()) is svc.snap.return_value
+    mmc = MagicMock()
+    mmc.mda.is_running.return_value = False  # a bare mock is truthy
+    assert _crisp_widget.snap_for_crispy(mmc) is svc.snap.return_value
     assert lasers == ["open", "close"]
 
 

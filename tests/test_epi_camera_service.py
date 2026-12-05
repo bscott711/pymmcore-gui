@@ -735,11 +735,17 @@ def test_snap_in_opm_still_uses_the_lasers_and_the_opm_service(
     monkeypatch: pytest.MonkeyPatch, lasers: list[str]
 ) -> None:
     calls: list[str] = []
-    opm = SimpleNamespace(snap=lambda: calls.append("snap"))
+    opm = SimpleNamespace(
+        state=CameraWorkerServiceState.IDLE,
+        snap=lambda: calls.append("snap"),
+        check_workers_alive=lambda: None,
+    )
     monkeypatch.setattr(CameraWorkerService, "_active", opm)
     set_active_controller(_OpmCtrl())
     window = SimpleNamespace(nm=MagicMock())
-    action = SimpleNamespace(mmc=MagicMock(), parent=lambda: window)
+    mmc = MagicMock()
+    mmc.mda.is_running.return_value = False  # a bare mock is truthy
+    action = SimpleNamespace(mmc=mmc, parent=lambda: window)
     snap_image(action, False)  # type: ignore[arg-type]
     assert lasers == ["open_selected_lasers", "close_selected_lasers"]
     assert calls == ["snap"]

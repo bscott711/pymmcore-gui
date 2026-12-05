@@ -28,13 +28,13 @@ from pymmcore_gui._qt.QtWidgets import (
     QPushButton,
     QWidget,
 )
-from pymmcore_gui.asi_z_stack.common import HardwareConstants
 from pymmcore_gui.asi_z_stack.galvo_position import (
     POSITION_TOLERANCE_DEG,
     move_galvo_slice,
     read_galvo_position,
 )
 from pymmcore_gui.asi_z_stack.live_offset import OFFSET_PROP, save_live_offset_deg
+from pymmcore_gui.asi_z_stack.slice_calibration import slice_slope_um_per_deg
 from pymmcore_gui.epi._mode import ScopeMode, current_mode
 
 logger = logging.getLogger(__name__)
@@ -71,8 +71,10 @@ class GalvoControlWidget(QWidget):
         super().__init__(parent)
         self._device = device_label
         self._mmc = mmcore or CMMCorePlus.instance()
-        self._slope = HardwareConstants().slice_calibration_slope_um_per_deg or 100.0
         self._writing = False
+        # The slope the spin box's um value and range were last computed with
+        # (see _refresh_offset); None until the first refresh.
+        self._labelled_slope: float | None = None
 
         self.offset = QDoubleSpinBox()
         self.offset.setDecimals(2)
@@ -120,6 +122,11 @@ class GalvoControlWidget(QWidget):
 
     # ------------------------------------------------------------------
 
+    @property
+    def _slope(self) -> float:
+        """Slice slope in um per degree, read at call time (see slice_calibration)."""
+        return slice_slope_um_per_deg()
+
     def _limits_deg(self) -> tuple[float, float] | None:
         mmc = self._mmc
         with suppress(Exception):
@@ -138,18 +145,27 @@ class GalvoControlWidget(QWidget):
             return None
 
     def _refresh_offset(self) -> float | None:
-        """Show the card's offset property (no write, no mirror readback)."""
+        """Show the card's offset property (no write, no mirror readback).
+
+        The um value and range are labelled with the current slope, which is
+        remembered so a spin-box edit made against an older slope is caught.
+        """
         limits = self._limits_deg()
         deg = self._read_deg()
+        slope = self._slope
         self.offset.blockSignals(True)
         try:
             if limits is not None:
-                lo, hi = sorted((limits[0] * self._slope, limits[1] * self._slope))
+                lo, hi = sorted((limits[0] * slope, limits[1] * slope))
                 self.offset.setRange(lo, hi)
             if deg is not None:
-                self.offset.setValue(deg * self._slope)
+                self.offset.setValue(deg * slope)
         finally:
             self.offset.blockSignals(False)
+        if deg is not None or self._labelled_slope is None:
+            # An unread card leaves the old number in the box: it stays
+            # labelled with the old slope, so the next edit is caught again.
+            self._labelled_slope = slope
         self.degrees.setText("" if deg is None else f"{deg:.4f} deg")
         return deg
 
@@ -175,8 +191,9 @@ class GalvoControlWidget(QWidget):
     def refresh(self) -> None:
         """Show the card's current offset and mirror position (no write).
 
-        The mirror is only read back when no MDA is running, so the GUI thread
-        never issues serial readbacks mid-acquisition.
+        Also re-labels the um values with the current slice slope; call it after
+        the slope setting changes. The mirror is only read back when no MDA is
+        running, so the GUI thread never issues serial readbacks mid-acquisition.
         """
         deg = self._refresh_offset()
         if not self._mmc.mda.is_running():
@@ -245,4 +262,16 @@ class GalvoControlWidget(QWidget):
         self.set_offset_deg(current + direction * self.step.value() / self._slope)
 
     def _on_spin_changed(self, um: float) -> None:
-        self.set_offset_deg(um / self._slope)
+        slope = self._slope
+        if slope != self._labelled_slope:
+            # The box shows um at an older slope, so *um* means nothing at
+            # this one: re-label from the card's degrees and do not move.
+            logger.info(
+                "Galvo slice slope changed (%s -> %s um/deg); offset re-labelled, "
+                "not moved",
+                self._labelled_slope,
+                slope,
+            )
+            self.refresh()
+            return
+        self.set_offset_deg(um / slope)

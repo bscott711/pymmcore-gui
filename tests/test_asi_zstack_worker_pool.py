@@ -11,12 +11,14 @@ unit-testable with a mocked logfile.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pymmcore_gui.asi_z_stack.worker_pool as worker_pool_mod
 from pymmcore_gui.asi_z_stack.worker_pool import _worker_stderr_file
 
 if TYPE_CHECKING:
+    import threading
+
     import pytest
 
 
@@ -398,3 +400,144 @@ def test_handle_from_config_without_geometry_raises() -> None:
 
     with pytest.raises(ValueError, match="no geometry"):
         CameraWorkerHandle.from_config(CameraWorkerConfig(camera_label="X"), n_slots=2)
+
+
+def test_shutdown_all_continues_after_one_shared_memory_error() -> None:
+    """A BufferError closing one worker's shared memory (a frame view still
+    exported) used to skip the cleanup of every later worker."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from pymmcore_gui.asi_z_stack.worker_pool import (
+        CameraWorkerHandle,
+        CameraWorkerPool,
+    )
+
+    calls: list[str] = []
+
+    def _handle(label: str, close_error: BaseException | None) -> CameraWorkerHandle:
+        handle = CameraWorkerHandle(
+            label,
+            None,  # type: ignore[arg-type]
+            height=1,
+            width=1,
+            dtype="uint16",
+            n_slots=1,
+        )
+
+        def _close() -> None:
+            calls.append(f"{label}.close")
+            if close_error is not None:
+                raise close_error
+
+        handle.shm = SimpleNamespace(  # type: ignore[assignment]
+            close=_close, unlink=lambda: calls.append(f"{label}.unlink")
+        )
+        return handle
+
+    pool = CameraWorkerPool(
+        [
+            _handle("Camera-1", BufferError("cannot close exported pointers exist")),
+            _handle("Camera-2", None),
+            _handle("Camera-3", FileNotFoundError()),
+        ]
+    )
+    with patch(
+        "pymmcore_gui.asi_z_stack.worker_pool._pymmcore_plus_logger.error"
+    ) as log_error:
+        pool.shutdown_all(timeout=0.1)
+
+    assert calls == [
+        "Camera-1.close",
+        "Camera-1.unlink",
+        "Camera-2.close",
+        "Camera-2.unlink",
+        "Camera-3.close",
+        "Camera-3.unlink",
+    ]
+    # Only the BufferError is logged; a missing segment stays silent.
+    assert log_error.call_count == 1
+    assert "Camera-1" in log_error.call_args.args[0]
+
+
+def _dying_pipe_handle(label: str, exitcode: int):  # type: ignore[no-untyped-def]
+    """A pipe handle whose fake process reports *exitcode* once joined."""
+    handle, child, keep_open = _pipe_handle(label)
+    process: Any = handle.process
+    joins: list[float | None] = []
+
+    def _join(timeout: float | None = None) -> None:
+        joins.append(timeout)
+        process.exitcode = exitcode
+
+    process.join = _join
+    return handle, child, keep_open, joins
+
+
+def _die_after_one_command(child) -> threading.Thread:  # type: ignore[no-untyped-def]
+    """Fake worker: read one command, then exit (its pipe end closes)."""
+    import threading
+
+    def _run() -> None:
+        child.recv()
+        child.close()
+
+    t = threading.Thread(target=_run)
+    t.start()
+    return t
+
+
+_EXIT = -1073740791  # STATUS_STACK_BUFFER_OVERRUN, signed
+
+
+def test_iter_frames_dead_worker_pipe_eof_raises_worker_died() -> None:
+    """When a worker dies its pipe reads EOF before its sentinel is looked
+    at; that used to surface as a bare EOFError with no camera label."""
+    import pytest
+
+    from pymmcore_gui.asi_z_stack.worker_pool import CameraWorkerPool, WorkerDiedError
+
+    handle, child, _keep, joins = _dying_pipe_handle("Camera-1", _EXIT)
+    child.close()
+    with pytest.raises(WorkerDiedError) as info:
+        list(CameraWorkerPool([handle]).iter_frames(stall_timeout_s=2.0))
+    assert (info.value.camera_label, info.value.exitcode) == ("Camera-1", _EXIT)
+    assert isinstance(info.value.__cause__, EOFError)
+    assert joins and joins[0] is not None  # bounded join for the exit code
+
+
+def test_arm_dead_worker_pipe_eof_raises_worker_died() -> None:
+    import pytest
+
+    from pymmcore_gui.asi_z_stack.worker_pool import CameraWorkerPool, WorkerDiedError
+
+    handle, child, _keep, _joins = _dying_pipe_handle("Camera-2", _EXIT)
+    t = _die_after_one_command(child)
+    try:
+        with pytest.raises(WorkerDiedError) as info:
+            CameraWorkerPool([handle]).arm_all(5, armed_timeout=2.0)
+    finally:
+        t.join(timeout=2.0)
+    assert (info.value.camera_label, info.value.exitcode) == ("Camera-2", _EXIT)
+
+
+def test_roi_and_property_requests_dead_worker_raise_worker_died() -> None:
+    import pytest
+
+    from pymmcore_gui.asi_z_stack.worker_pool import WorkerDiedError
+
+    handle, child, _keep, _joins = _dying_pipe_handle("Camera-1", _EXIT)
+    t = _die_after_one_command(child)
+    try:
+        with pytest.raises(WorkerDiedError, match="Camera-1"):
+            handle.get_roi(timeout=2.0)
+    finally:
+        t.join(timeout=2.0)
+
+    handle, child, _keep, _joins = _dying_pipe_handle("Camera-1", _EXIT)
+    t = _die_after_one_command(child)
+    try:
+        with pytest.raises(WorkerDiedError, match="Camera-1"):
+            handle.set_properties((("Port", "Sensitivity"),), timeout=2.0)
+    finally:
+        t.join(timeout=2.0)

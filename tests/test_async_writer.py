@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import useq
 
-from pymmcore_gui._async_writer import AsyncWriter
+from pymmcore_gui._async_writer import GALVO_SCAN_NAME, AsyncWriter
 from pymmcore_gui._multi_camera_handler import MultiCameraHandler
 
 if TYPE_CHECKING:
@@ -360,3 +360,232 @@ def test_zero_frame_canceled_run_is_reported_but_not_sticky(tmp_path: Path) -> N
     assert err.persistent_notice is False
     assert ZeroFrameSaveError.persistent_notice is True  # class default unchanged
     assert (store / ".run_status.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# galvo scan record: .galvo_scan.json sidecar written once at sequenceStarted
+# ---------------------------------------------------------------------------
+
+GALVO_RECORD: dict[str, Any] = {
+    "format": 1,
+    "galvo_label": "Scanner:AB:33",
+    "slope_um_per_deg": 98.5,
+    "slope_uncertainty_um_per_deg": 0.4,
+    "slope_method": "test",
+    "slope_measured_at": "2026-12-01T10:00:00+00:00",
+    "amplitude_deg": 0.3,
+    "offset_deg": -0.26,
+    "live_offset_deg": -0.26,
+    "nominal_step_um": 0.5,
+    "num_slices": 61,
+    "stationary": False,
+}
+
+
+def _galvo_writer(store: Path) -> AsyncWriter:
+    return AsyncWriter(
+        _zarr_writer(store),
+        name="cam",
+        reporter=lambda e, c: None,
+        finish_reason=lambda: "completed",
+    )
+
+
+def _drive_with(handler: Any, meta: Any) -> None:
+    handler.sequenceStarted(SEQ, meta)
+    for i, event in enumerate(SEQ):
+        handler.frameReady(np.full((4, 4), i, dtype=np.uint16), event, {})
+    handler.sequenceFinished(SEQ)
+
+
+def test_galvo_sidecar_written_with_exact_record(tmp_path: Path) -> None:
+    import json
+
+    ref = tmp_path / "ref.ome.zarr"
+    w_ref: Any = _zarr_writer(ref)
+    _drive_with(w_ref, {})
+
+    store = tmp_path / "exp.ome.zarr"
+    w = _galvo_writer(store)
+    _drive_with(w, {"extra": {"galvo_scan": GALVO_RECORD}})
+
+    assert w.frames_written == N_FRAMES
+    sidecar = store / GALVO_SCAN_NAME
+    assert json.loads(sidecar.read_text(encoding="utf-8")) == GALVO_RECORD
+    assert _relpaths(store) == _relpaths(ref) | {GALVO_SCAN_NAME}
+    assert not list(store.rglob("*.part"))
+
+
+def test_galvo_sidecar_exists_before_first_frame(tmp_path: Path) -> None:
+    """Written at sequence start, so it survives a run that crashes mid-way."""
+    store = tmp_path / "exp.ome.zarr"
+    w = _galvo_writer(store)
+    w.sequenceStarted(SEQ, {"extra": {"galvo_scan": GALVO_RECORD}})
+    try:
+        assert (store / GALVO_SCAN_NAME).is_file()
+    finally:
+        w.sequenceFinished(SEQ)
+
+
+def test_galvo_sidecar_absent_without_record(tmp_path: Path) -> None:
+    store = tmp_path / "exp.ome.zarr"
+    _drive_with(_galvo_writer(store), {"extra": {}})
+    assert not (store / GALVO_SCAN_NAME).exists()
+
+
+@pytest.mark.parametrize(
+    "meta",
+    [
+        None,
+        {"extra": None},
+        {"extra": "galvo_scan"},
+        {"extra": {"galvo_scan": None}},
+        {"extra": {"galvo_scan": [1, 2, 3]}},
+        {"extra": {"galvo_scan": {"bad": object()}}},
+        {"extra": {"galvo_scan": {"bad": float("nan")}}},
+    ],
+    ids=[
+        "none",
+        "extra-none",
+        "extra-str",
+        "record-none",
+        "record-list",
+        "not-serialisable",
+        "nan",
+    ],
+)
+def test_galvo_sidecar_malformed_meta_is_harmless(tmp_path: Path, meta: Any) -> None:
+    store = tmp_path / "exp.ome.zarr"
+    w = _galvo_writer(store)
+    _drive_with(w, meta)  # must not raise
+
+    assert w.frames_written == N_FRAMES
+    assert not (store / GALVO_SCAN_NAME).exists()
+    assert not list(store.rglob("*.part"))
+
+
+def test_galvo_sidecar_never_overwrites(tmp_path: Path, caplog: Any) -> None:
+    """A differing sidecar is kept, with a warning (the run's record is not it)."""
+    import logging
+
+    store = tmp_path / "exp.ome.zarr"
+    w = _galvo_writer(store)
+    # the store directory exists as soon as the wrapped writer is built
+    (store / GALVO_SCAN_NAME).write_text('{"first": true}\n')
+    with caplog.at_level(logging.DEBUG, logger="pymmcore_gui._async_writer"):
+        _drive_with(w, {"extra": {"galvo_scan": GALVO_RECORD}})
+
+    assert (store / GALVO_SCAN_NAME).read_text() == '{"first": true}\n'
+    assert not list(store.rglob("*.part"))
+    differs = [r for r in caplog.records if "differs" in r.getMessage()]
+    assert [r.levelno for r in differs] == [logging.WARNING]
+
+
+def test_an_identical_galvo_sidecar_is_kept_quietly(
+    tmp_path: Path, caplog: Any
+) -> None:
+    import json
+    import logging
+
+    store = tmp_path / "exp.ome.zarr"
+    w = _galvo_writer(store)
+    text = json.dumps(GALVO_RECORD, indent=2, sort_keys=True, allow_nan=False)
+    (store / GALVO_SCAN_NAME).write_text(text + "\n", encoding="utf-8")
+    with caplog.at_level(logging.DEBUG, logger="pymmcore_gui._async_writer"):
+        _drive_with(w, {"extra": {"galvo_scan": GALVO_RECORD}})
+
+    assert (store / GALVO_SCAN_NAME).read_text(encoding="utf-8") == text + "\n"
+    sidecar = [r for r in caplog.records if GALVO_SCAN_NAME in r.getMessage()]
+    assert [r.levelno for r in sidecar] == [logging.DEBUG]
+    assert "already in" in sidecar[0].getMessage()
+
+
+def test_galvo_sidecar_write_failure_is_logged_not_raised(
+    tmp_path: Path, monkeypatch: Any, caplog: Any
+) -> None:
+    import logging
+    import os
+
+    def _boom(*a: Any, **k: Any) -> None:
+        raise OSError("disk gone")
+
+    class _OS:
+        replace = staticmethod(_boom)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(os, name)
+
+    store = tmp_path / "exp.ome.zarr"
+    w = _galvo_writer(store)
+    # only the sidecar's os.replace fails (zarr itself uses os.replace too)
+    monkeypatch.setattr("pymmcore_gui._async_writer.os", _OS())
+    with caplog.at_level(logging.WARNING, logger="pymmcore_gui._async_writer"):
+        w.sequenceStarted(SEQ, {"extra": {"galvo_scan": GALVO_RECORD}})
+    monkeypatch.undo()
+    w.sequenceFinished(SEQ)
+
+    assert not (store / GALVO_SCAN_NAME).exists()
+    assert not list(store.rglob("*.part"))
+    assert any(GALVO_SCAN_NAME in r.getMessage() for r in caplog.records)
+
+
+def test_galvo_sidecar_not_written_for_non_path_writer() -> None:
+    inner = _RecordingWriter()
+    w = AsyncWriter(inner, name="cam", reporter=lambda e, c: None)
+    _drive_with(w, {"extra": {"galvo_scan": GALVO_RECORD}})  # no store dir: no-op
+    assert inner.started and inner.finished
+
+
+def test_galvo_sidecar_per_camera_store(tmp_path: Path, monkeypatch: Any) -> None:
+    """MultiCameraHandler forwards the summary meta; each camera store gets one."""
+    import json
+
+    monkeypatch.setattr(
+        "pymmcore_gui._async_writer.report_background_exception",
+        lambda e, c="": None,
+    )
+
+    class _StubCore:
+        def getNumberOfCameraChannels(self) -> int:
+            return 2
+
+        def getCameraDevice(self) -> str:
+            return "MultiCam"
+
+        def getPhysicalCameraDevice(self, i: int) -> str:
+            return ["Camera", "Camera2"][i]
+
+    handler = MultiCameraHandler(
+        tmp_path / "acq.ome.zarr",
+        mmcore=_StubCore(),  # type: ignore[arg-type] # pyright: ignore[reportArgumentType]
+    )
+    handler.sequenceStarted(SEQ, {"extra": {"galvo_scan": GALVO_RECORD}})
+    handler.sequenceFinished(SEQ)
+
+    stores = sorted(tmp_path.glob("*.ome.zarr"))
+    assert len(stores) == 2
+    for store in stores:
+        loaded = json.loads((store / GALVO_SCAN_NAME).read_text(encoding="utf-8"))
+        assert loaded == GALVO_RECORD
+        assert not list(store.rglob("*.part"))
+
+
+def test_galvo_sidecar_is_backfill_metadata_and_ignored_by_classifier(
+    tmp_path: Path,
+) -> None:
+    """Pinned opym: sidecar is shipped as metadata, the array is unchanged."""
+    bfill = pytest.importorskip("opym.stream.bfill")
+
+    ref = tmp_path / "ref.ome.zarr"
+    _drive_with(_zarr_writer(ref), {})
+    store = tmp_path / "exp.ome.zarr"
+    _drive_with(_galvo_writer(store), {"extra": {"galvo_scan": GALVO_RECORD}})
+
+    main_ref = bfill.main_array_rel(ref)
+    main_store = bfill.main_array_rel(store)
+    assert main_store == main_ref == "p0"
+    assert GALVO_SCAN_NAME in bfill.meta_files(store, main_store)
+    assert GALVO_SCAN_NAME not in bfill.meta_files(ref, main_ref)
+    assert set(bfill.meta_files(store, main_store)) - {GALVO_SCAN_NAME} == set(
+        bfill.meta_files(ref, main_ref)
+    )

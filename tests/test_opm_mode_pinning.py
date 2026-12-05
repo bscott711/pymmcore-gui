@@ -201,6 +201,7 @@ def _fake_service(calls: list[str], state: CameraWorkerServiceState) -> SimpleNa
         snap=lambda: calls.append("svc.snap"),
         start_live=lambda: calls.append("svc.start_live"),
         stop_live=lambda: calls.append("svc.stop_live"),
+        check_workers_alive=lambda: None,
     )
 
 
@@ -244,6 +245,7 @@ def test_snap_with_service_routes_through_pool_not_core(
     laser_calls: list[str],
 ) -> None:
     mmc = MagicMock()
+    mmc.mda.is_running.return_value = False  # a bare mock is truthy: "MDA running"
     svc = _fake_service(laser_calls, CameraWorkerServiceState.IDLE)
     with patch.object(CameraWorkerService, "_active", svc):
         snap_image(_action(mmc), False)  # type: ignore[arg-type]
@@ -260,9 +262,11 @@ def test_snap_with_service_closes_lasers_when_snap_fails(
         raise RuntimeError("workers")
 
     svc.snap = _boom
+    mmc = MagicMock()
+    mmc.mda.is_running.return_value = False  # a bare mock is truthy: "MDA running"
     with patch.object(CameraWorkerService, "_active", svc):
         with pytest.raises(RuntimeError, match="workers"):
-            snap_image(_action(MagicMock()), False)  # type: ignore[arg-type]
+            snap_image(_action(mmc), False)  # type: ignore[arg-type]
     assert laser_calls == ["open", "close"]
 
 

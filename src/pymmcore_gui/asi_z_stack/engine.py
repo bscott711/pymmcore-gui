@@ -1,7 +1,8 @@
 # src/pymmcore_gui/asi_z_stack/engine.py
 import logging
+import math
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
@@ -16,7 +17,11 @@ from pymmcore_plus.metadata import (
 )
 from useq import MDAEvent, MDASequence
 
-from pymmcore_gui._settings import SpimTimingSettingsV1
+from pymmcore_gui._exceptions import report_background_exception
+from pymmcore_gui._settings import (
+    SliceCalibrationV1,
+    SpimTimingSettingsV1,
+)
 
 from .asi_controller import (
     close_all_lasers,
@@ -30,6 +35,12 @@ from .asi_controller import (
 from .camera_worker_service import CameraWorkerService
 from .common import AcquisitionSettings, HardwareConstants
 from .galvo_position import move_galvo_slice
+from .slice_calibration import (
+    effective_slope,
+    reported_method,
+    slice_calibration,
+    valid_uncertainty,
+)
 from .spim_timing import (
     LEGACY_SETTLE_MS,
     SliceTiming,
@@ -86,6 +97,16 @@ _GALVO_SCAN_PROPS = (
 )
 
 
+class _TeardownIncompleteError(RuntimeError):
+    """One or more ``teardown_sequence`` steps failed (the rest still ran).
+
+    Shown as a sticky notice: the hardware may be left in a run state (galvo
+    sweeping, PLogic clock on, a laser open) until the user checks it.
+    """
+
+    persistent_notice = True
+
+
 @dataclass
 class _VolumeRecord:
     """Focus/position state around one hardware-triggered volume.
@@ -109,6 +130,97 @@ def _try_float(value: Any) -> float | None:
         return float(value)
     except (TypeError, ValueError):
         return None
+
+
+def _finite_or_none(value: Any) -> float | None:
+    """``float(value)`` if that is finite, else None (the record is strict JSON)."""
+    number = _try_float(value)
+    return number if number is not None and math.isfinite(number) else None
+
+
+def _build_galvo_record(
+    *,
+    galvo_label: str,
+    cal: SliceCalibrationV1,
+    slope: float,
+    used_stored: bool,
+    amplitude_written: str,
+    offset_written: str,
+    live_offset_deg: float,
+    nominal_step_um: float,
+    num_slices: int,
+    stationary: bool,
+) -> dict[str, Any]:
+    """Build the per-run ``galvo_scan`` record (format 1).
+
+    ``slope`` and ``used_stored`` are :func:`effective_slope` of ``cal``, from the
+    one read of the record per run, so the slope and its provenance agree. If
+    the stored slope was not used (it was not plausible and the nominal slope
+    was), the provenance says nominal.
+
+    Keys (angles are the card's degrees; z is um of sample z):
+
+    - ``format`` (int): 1.
+    - ``galvo_label`` (str): the galvo device.
+    - ``slope_um_per_deg`` (float): the slice slope the run used, um per degree.
+    - ``slope_uncertainty_um_per_deg`` (float >= 0 or None): its uncertainty;
+      None if unknown, nominal, or not a finite number >= 0.
+    - ``slope_method`` (str), ``slope_measured_at`` (str, ISO 8601 or ""): where
+      the slope came from.
+    - ``amplitude_deg`` (float or None): ``SingleAxisYAmplitude(deg)`` as
+      written, the sweep from the first slice to the last; its sign is the sweep
+      direction (negative sweeps downward). ``0.0001`` for the stationary engine.
+    - ``offset_deg`` (float or None): ``SingleAxisYOffset(deg)`` as written, the
+      sweep centre (absolute galvo position, Live offset included).
+    - ``live_offset_deg`` (float or None): the Live offset the sweep is placed
+      relative to (the card's offset before the run).
+    - ``nominal_step_um`` (float or None): the REQUESTED step between consecutive
+      slices in um, signed like ``amplitude_deg``; 0.0 without a z plan. The
+      amplitude was computed from it at the recorded slope, so it is the real
+      step only if that slope is the true one.
+    - ``num_slices`` (int): slices per sweep.
+    - ``stationary`` (bool): True if the galvo does not sweep.
+
+    The actual step is ``|amplitude_deg| * true_slope / (num_slices - 1)`` um.
+    ``amplitude_deg`` and ``offset_deg`` are ``float()`` of the exact strings sent
+    to the card, so the record holds what the card was given. Any value that is
+    not a finite number (a NaN Live offset, say) is stored as None, so the record
+    stays strict JSON.
+    """
+    return {
+        "format": 1,
+        "galvo_label": galvo_label,
+        "slope_um_per_deg": float(slope),
+        "slope_uncertainty_um_per_deg": (
+            valid_uncertainty(cal.uncertainty_um_per_deg) if used_stored else None
+        ),
+        "slope_method": reported_method(cal, used_stored),
+        "slope_measured_at": cal.measured_at if used_stored else "",
+        "amplitude_deg": _finite_or_none(amplitude_written),
+        "offset_deg": _finite_or_none(offset_written),
+        "live_offset_deg": _finite_or_none(live_offset_deg),
+        "nominal_step_um": _finite_or_none(nominal_step_um),
+        "num_slices": int(num_slices),
+        "stationary": bool(stationary),
+    }
+
+
+def _attach_galvo_record(summary: Any, record: dict[str, Any] | None) -> None:
+    """Put a copy of *record* at ``summary["extra"]["galvo_scan"]``.
+
+    Tolerates a missing record, a summary that is not a dict (tests stub it to
+    ``None``) and a non-dict ``extra``; never raises.
+    """
+    if record is None or not isinstance(summary, dict):
+        return
+    try:
+        extra = summary.setdefault("extra", {})
+        if not isinstance(extra, dict):
+            logger.warning("Summary metadata 'extra' is not a dict; galvo_scan dropped")
+            return
+        extra["galvo_scan"] = dict(record)
+    except Exception as e:
+        logger.warning("Could not attach the galvo_scan record: %r", e)
 
 
 class _ASITriggerEngineBase(MDAEngine):
@@ -168,6 +280,9 @@ class _ASITriggerEngineBase(MDAEngine):
         # not captured or unreadable); teardown statically moves the mirror
         # back to it, since the offset property is only the sweep centre.
         self._live_offset_deg: float | None = None
+        # The galvo_scan record of the current run (see _build_galvo_record);
+        # None until setup_sequence builds it.
+        self._galvo_record: dict[str, Any] | None = None
 
     def _set_event_z(self, event: MDAEvent) -> None:
         """No-op: Z-stepping here is done entirely by the galvo hardware trigger.
@@ -1049,9 +1164,17 @@ class ASISPIMEngine(_ASITriggerEngineBase):
         self._galvo_timing_before: dict[str, str] | None = None
         # Set once parking has failed this run (reset in setup_sequence).
         self._park_disabled = False
+        # Whether this run's setup_sequence captured _original_autoshutter
+        # (reset at the top of setup_sequence; see _restore_autoshutter).
+        self._autoshutter_captured = False
 
     def _check_galvo_reach(
-        self, amplitude_deg: float, offset_deg: float, live_offset_deg: float = 0.0
+        self,
+        amplitude_deg: float,
+        offset_deg: float,
+        live_offset_deg: float = 0.0,
+        *,
+        slope: float,
     ) -> None:
         """Raise if the requested sweep falls outside the galvo's property limits.
 
@@ -1061,7 +1184,6 @@ class ASISPIMEngine(_ASITriggerEngineBase):
         """
         mmc = self.mmcore
         label = self.hw.galvo_a_label
-        slope = self.hw.slice_calibration_slope_um_per_deg
         if mmc.hasPropertyLimits(label, "SingleAxisYOffset(deg)"):
             lo = mmc.getPropertyLowerLimit(label, "SingleAxisYOffset(deg)")
             hi = mmc.getPropertyUpperLimit(label, "SingleAxisYOffset(deg)")
@@ -1402,12 +1524,23 @@ class ASISPIMEngine(_ASITriggerEngineBase):
         """Prepare hardware and calculate Z-stack parameters."""
         from pymmcore_gui._settings import SettingsV1
 
+        # Teardown restores autoshutter only to a value this run captured
+        # (step 3 below); a setup that fails before then leaves it alone.
+        self._autoshutter_captured = False
         self._refuse_dead_pool()
+        self._galvo_record = None
 
         # 0. Force the sequence's first channel to get a real hardware
         # config switch -- see _reset_channel_config_cache's docstring.
         self._reset_channel_config_cache()
         self._snapshot_piezo_position()
+
+        # One slope for the whole run: the sweep, the reach check and the
+        # record below all use this value, whatever the setting does later.
+        # The record is read once and the slope derived from that same object,
+        # so the slope and its provenance cannot come from two different saves.
+        cal = slice_calibration()
+        slope, used_stored = effective_slope(cal)
 
         # The galvo offset Live sits at defines the Live plane; every z-plan
         # is placed relative to it (see z_scan.py).
@@ -1429,15 +1562,16 @@ class ASISPIMEngine(_ASITriggerEngineBase):
             scan = compute_galvo_scan(
                 sequence.z_plan,
                 current_focus_um=current_focus,
-                slope_um_per_deg=self.hw.slice_calibration_slope_um_per_deg,
+                slope_um_per_deg=slope,
                 live_offset_deg=live_offset_deg,
             )
             self._num_slices = scan.num_slices
             self._z_positions = scan.z_positions
+            nominal_step_um = scan.step_um
             galvo_amplitude_deg = scan.amplitude_deg
             galvo_offset_deg = scan.offset_deg
             self._check_galvo_reach(
-                galvo_amplitude_deg, galvo_offset_deg, live_offset_deg
+                galvo_amplitude_deg, galvo_offset_deg, live_offset_deg, slope=slope
             )
             direction = "up" if getattr(sequence.z_plan, "go_up", True) else "down"
             note = (
@@ -1454,6 +1588,33 @@ class ASISPIMEngine(_ASITriggerEngineBase):
             self._z_positions = ()
             galvo_amplitude_deg = 0.0
             galvo_offset_deg = live_offset_deg
+            nominal_step_um = 0.0
+
+        # What is written to the card, and the record of it (the strings are
+        # the single source for both, so they cannot drift apart).
+        amplitude_written = f"{galvo_amplitude_deg:.4f}"
+        offset_written = f"{galvo_offset_deg:.4f}"
+        try:
+            self._galvo_record = _build_galvo_record(
+                galvo_label=self.hw.galvo_a_label,
+                cal=cal,
+                slope=slope,
+                used_stored=used_stored,
+                amplitude_written=amplitude_written,
+                offset_written=offset_written,
+                live_offset_deg=live_offset_deg,
+                nominal_step_um=nominal_step_um,
+                num_slices=self._num_slices,
+                stationary=False,
+            )
+        except Exception as e:
+            self._galvo_record = None
+            logger.warning(f"Could not build the galvo_scan record: {e!r}")
+        logger.info(
+            f"Galvo slice slope {slope:.4f} um/deg "
+            f"(method: {reported_method(cal, used_stored)}; "
+            f"measured_at: {(cal.measured_at if used_stored else '') or 'never'})."
+        )
 
         # 2. Determine exposure
         if (
@@ -1473,6 +1634,7 @@ class ASISPIMEngine(_ASITriggerEngineBase):
         # 3. Prepare Hardware
         logger.info("--- SEQUENCE STARTED: Preparing PLogic and Camera ---")
         self._original_autoshutter = self.mmcore.getAutoShutter()
+        self._autoshutter_captured = True
         self.mmcore.setAutoShutter(False)
         # Circular-buffer sizing reads geometry from CameraWorkerService,
         # not the main-process core -- see _warn_if_circular_buffer_too_small's
@@ -1530,7 +1692,7 @@ class ASISPIMEngine(_ASITriggerEngineBase):
         self.mmcore.setProperty(
             self.hw.galvo_a_label,
             "SingleAxisYAmplitude(deg)",
-            f"{galvo_amplitude_deg:.4f}",
+            amplitude_written,
         )
         self.mmcore.setProperty(self.hw.galvo_a_label, "SPIMNumRepeats", "1")
         self.mmcore.setProperty(self.hw.galvo_a_label, "SPIMNumSides", "1")
@@ -1561,7 +1723,7 @@ class ASISPIMEngine(_ASITriggerEngineBase):
         self.mmcore.setProperty(
             self.hw.galvo_a_label,
             "SingleAxisYOffset(deg)",
-            f"{galvo_offset_deg:.4f}",
+            offset_written,
         )
         self.mmcore.setProperty(self.hw.galvo_a_label, "SPIMNumSlicesPerPiezo", "1")
         self.mmcore.setProperty(
@@ -1610,28 +1772,86 @@ class ASISPIMEngine(_ASITriggerEngineBase):
 
         # Return summary metadata. This automatically queries
         # getNumberOfCameraChannels() and informs the OmeWritersSink
-        # that it needs to expect interleaved multi-camera data.
-        return summary_metadata(self.mmcore, mda_sequence=sequence)
+        # that it needs to expect interleaved multi-camera data. The galvo_scan
+        # record rides along in ``extra`` for the output handlers.
+        summary = summary_metadata(self.mmcore, mda_sequence=sequence)
+        _attach_galvo_record(summary, self._galvo_record)
+        return summary
+
+    def _teardown_step(
+        self,
+        name: str,
+        step: Callable[[], object],
+        failed: list[tuple[str, Exception]],
+    ) -> None:
+        """Run one teardown step; log and record a failure instead of raising."""
+        try:
+            step()
+        except Exception as e:
+            logger.error(
+                f"Teardown step '{name}' failed; continuing with the rest.",
+                exc_info=True,
+            )
+            failed.append((name, e))
+
+    def _restore_autoshutter(self) -> None:
+        """Put back the autoshutter value this run's setup captured, if any."""
+        if not self._autoshutter_captured:
+            logger.debug(
+                "Autoshutter left as is: setup did not capture it for this run."
+            )
+            return
+        self.mmcore.setAutoShutter(self._original_autoshutter)
 
     def teardown_sequence(self, sequence: MDASequence) -> None:
-        """Clean up hardware state after the sequence finishes."""
+        """Clean up hardware state after the sequence finishes.
+
+        Never raises: each step runs on its own, so one serial error cannot
+        skip the laser safety net or the worker release, and the runner still
+        emits ``sequenceFinished`` (which finalizes the stores). Failed steps
+        are logged with their traceback and reported once at the end.
+        """
         logger.info("--- SEQUENCE FINISHED: Cleaning up hardware ---")
-        self._warn_if_piezo_moved()
-        self._log_drift_summary()
-        set_plogic_evaluation_clock(self.hw.tiger_comm_hub_label, running=False)
-        if self.hw.galvo_a_label in self.mmcore.getLoadedDevices():
-            self.mmcore.setProperty(self.hw.galvo_a_label, "SPIMState", "Idle")
+        failed: list[tuple[str, Exception]] = []
+        step = self._teardown_step
+        mmc = self.mmcore
+        galvo = self.hw.galvo_a_label
+        step("piezo check", self._warn_if_piezo_moved, failed)
+        step("drift summary", self._log_drift_summary, failed)
+        step(
+            "PLogic clock off (PM E=0)",
+            lambda: set_plogic_evaluation_clock(
+                self.hw.tiger_comm_hub_label, running=False
+            ),
+            failed,
+        )
+        galvo_loaded = False
+        try:
+            galvo_loaded = galvo in mmc.getLoadedDevices()
+        except Exception as e:
+            logger.error(
+                "Teardown step 'galvo device check' failed; skipping the galvo "
+                "restore steps.",
+                exc_info=True,
+            )
+            failed.append(("galvo device check", e))
+        if galvo_loaded:
+            step(
+                "SPIMState=Idle",
+                lambda: mmc.setProperty(galvo, "SPIMState", "Idle"),
+                failed,
+            )
             # Undo this run's sweep (amplitude and center shift) so Live/Snap
             # image the same plane they did before the MDA.
-            self._restore_galvo_scan()
-            self._return_galvo_to_live_offset()
-            self._restore_galvo_timing()
+            step("galvo sweep restore", self._restore_galvo_scan, failed)
+            step("galvo Live offset", self._return_galvo_to_live_offset, failed)
+            step("galvo timing restore", self._restore_galvo_timing, failed)
 
         # Belt-and-suspenders: exec_event's own finally block already closes
         # any shutter-gated laser it opened after every burst, so this is
         # only a safety net against a run aborting between volumes.
         if self.hw.laser_open_full_stack:
-            close_all_lasers()
+            step("close lasers", close_all_lasers, failed)
 
         # Deliberately not closing the global shutter here -- it's
         # session-level infrastructure (opened once via
@@ -1639,9 +1859,24 @@ class ASISPIMEngine(_ASITriggerEngineBase):
         # individual lasers), not something to toggle per MDA run. The
         # sibling repo's own cleanup never closes it either.
         time.sleep(0.1)
-        self.mmcore.setAutoShutter(self._original_autoshutter)
-        self._reclaim_from_workers()
+        step("autoshutter restore", self._restore_autoshutter, failed)
+        step("camera worker release", self._reclaim_from_workers, failed)
         logger.info("--- Hardware cleanup complete ---")
+        if failed:
+            self._report_teardown_failures(failed)
+
+    def _report_teardown_failures(self, failed: list[tuple[str, Exception]]) -> None:
+        """Raise one sticky GUI notice naming every teardown step that failed."""
+        try:
+            names = ", ".join(name for name, _ in failed)
+            err = _TeardownIncompleteError(
+                f"{len(failed)} cleanup step(s) failed: {names}. Check the "
+                "lasers, galvo and PLogic before the next run (details in the log)."
+            )
+            err.__cause__ = failed[0][1]
+            report_background_exception(err, "MDA teardown")
+        except Exception:
+            logger.exception("Could not report the failed teardown steps.")
 
 
 class ASIStationaryTriggerEngine(_ASITriggerEngineBase):
@@ -1700,6 +1935,7 @@ class ASIStationaryTriggerEngine(_ASITriggerEngineBase):
     def setup_sequence(self, sequence: MDASequence) -> SummaryMetaV1 | None:
         """Prepare hardware; both galvo and piezo stay stationary."""
         self._refuse_dead_pool()
+        self._galvo_record = None
         # 0. Force the sequence's first channel to get a real hardware
         # config switch -- see _reset_channel_config_cache's docstring.
         self._reset_channel_config_cache()
@@ -1839,7 +2075,29 @@ class ASIStationaryTriggerEngine(_ASITriggerEngineBase):
             f"(slices={self._num_slices}, exposure={self._exposure_ms:.1f}ms)"
         )
 
-        return summary_metadata(self.mmcore, mda_sequence=sequence)
+        # The slope is not used here (nothing scans); it is recorded for
+        # consistency with the scanning engine.
+        try:
+            cal = slice_calibration()
+            slope, used_stored = effective_slope(cal)
+            self._galvo_record = _build_galvo_record(
+                galvo_label=self.hw.galvo_a_label,
+                cal=cal,
+                slope=slope,
+                used_stored=used_stored,
+                amplitude_written="0.0001",
+                offset_written=str(hold_offset_deg),
+                live_offset_deg=hold_offset_deg,
+                nominal_step_um=0.0,
+                num_slices=self._num_slices,
+                stationary=True,
+            )
+        except Exception as e:
+            self._galvo_record = None
+            logger.warning(f"Could not build the galvo_scan record: {e!r}")
+        summary = summary_metadata(self.mmcore, mda_sequence=sequence)
+        _attach_galvo_record(summary, self._galvo_record)
+        return summary
 
     def teardown_sequence(self, sequence: MDASequence) -> None:
         """Clean up hardware state after the sequence finishes."""

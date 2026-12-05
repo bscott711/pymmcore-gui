@@ -53,6 +53,7 @@ def snap_for_crispy(mmc: CMMCorePlus) -> dict[str, np.ndarray]:
     """
     from CRISPy.imaging import core_snap
 
+    from pymmcore_gui.actions.core_actions import worker_snap_with_lasers
     from pymmcore_gui.asi_z_stack.asi_controller import (
         close_selected_lasers,
         open_selected_lasers,
@@ -68,13 +69,14 @@ def snap_for_crispy(mmc: CMMCorePlus) -> dict[str, np.ndarray]:
         return epi_snap(mmc)
 
     svc = CameraWorkerService.get_active()
-    if svc is None and mmc.isSequenceRunning():
+    if svc is not None:
+        # Camera-1/Camera-2 live in worker processes; svc.snap() stops Live.
+        # Refused before any laser write while an MDA runs.
+        return worker_snap_with_lasers(svc, mmc)
+    if mmc.isSequenceRunning():
         mmc.stopSequenceAcquisition()
     open_selected_lasers()
     try:
-        if svc is not None:
-            # Camera-1/Camera-2 live in worker processes; svc.snap() stops Live.
-            return svc.snap()
         return core_snap(mmc)
     finally:
         close_selected_lasers()

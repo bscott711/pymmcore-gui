@@ -50,6 +50,7 @@ import logging
 import os
 import posixpath
 import queue
+import re
 import socket
 import sys
 import threading
@@ -188,7 +189,21 @@ _LINKS_DOWN_ALARM_S = 15.0
 # No camera plane reached the stream this long after the run started: an
 # earlier frameReady slot raising skips ours (psygnal stops the emit loop).
 _NO_FRAMES_ALARM_S = 120.0
+# A run whose runner never emitted sequenceFinished/sequenceCanceled (an error
+# in its teardown) is ended by its sender once the MDA has been seen stopped
+# for this long with no plane coming; before, its session and Argus's live
+# lease stayed open until the next run started. A paused MDA or a long
+# interval between timepoints still counts as running, so neither ends it,
+# and a cancel or a teardown gets this long to send its own signal.
+_NO_END_SIGNAL_S = 60.0
+_NO_END_SIGNAL_DETAIL = "no end-of-run signal"
 _STALL_LABEL_STEP_S = 10
+# What a ZMQ endpoint has to look like here (zmq's own error just says
+# "Invalid argument"); the host may be a name, an IPv4 or a bracketed IPv6,
+# optionally after zmq's "source;" address.
+_ENDPOINT_RE = re.compile(
+    r"tcp://(?:[^\s;/]+:\d+;)?(\[[0-9A-Fa-f:.]+\]|[^\s:;/\[\]]+):(\d+)"
+)
 _HOST = socket.gethostname()
 _DTYPE_BY_BYTES_PER_PIXEL = {1: "uint8", 2: "uint16", 4: "uint32"}
 
@@ -533,6 +548,29 @@ def hard_cap_bytes(setting_mb: int) -> int:
     return ram // 4 if ram else _FALLBACK_HARD_CAP_BYTES
 
 
+def _check_endpoint(endpoint: str, setting: str) -> None:
+    """Raise a ValueError naming ``setting`` unless ``endpoint`` is tcp://host:port."""
+    match = _ENDPOINT_RE.fullmatch(endpoint)
+    if match is None:
+        raise ValueError(
+            f"ArgusStreamSettingsV1.{setting} gives the endpoint {endpoint!r}, "
+            "which is not tcp://host:port (for example tcp://137.216.250.14:5556)"
+        )
+    if not 0 < int(match.group(2)) < 65536:
+        raise ValueError(
+            f"ArgusStreamSettingsV1.{setting} gives the endpoint {endpoint!r}, "
+            f"whose port {match.group(2)} is not in 1-65535"
+        )
+
+
+def _failed_label(detail: str) -> str:
+    """The status label's text for a run whose sender failed."""
+    return (
+        f"stream sender failed ({detail}); local save continues -- "
+        "send this run from it"
+    )
+
+
 class _Link:
     """One connection of a run: a DEALER socket and its connection monitor.
 
@@ -562,8 +600,12 @@ class _Link:
         self.monitor = sock.get_monitor_socket(
             zmq.EVENT_HANDSHAKE_SUCCEEDED | zmq.EVENT_DISCONNECTED
         )
-        sock.connect(endpoint)
         self.sock = sock
+        try:
+            sock.connect(endpoint)
+        except Exception:
+            self.close()  # no socket left open behind a failed link
+            raise
 
     def poll_events(self) -> tuple[bool, bool]:
         """Apply queued monitor events; return (came up, went down)."""
@@ -612,7 +654,10 @@ class _RunWorker(threading.Thread):
     Reporting: once Argus advertises them, the run sends a HEARTBEAT every
     ``_HEARTBEAT_EVERY_S`` and the stream log (CLIENT_LOG). The status label
     turns to STALLED when Argus confirms nothing for about a minute, and to
-    ERROR (with SESSION_END "client_error") if this sender itself fails.
+    ERROR (with SESSION_END "client_error") if this sender itself fails,
+    including while it opens the session; :meth:`submit` then refuses new
+    volumes. A run whose end-of-run signal never comes ends itself once the
+    MDA has stopped (see ``_NO_END_SIGNAL_S``).
     """
 
     def __init__(
@@ -626,8 +671,12 @@ class _RunWorker(threading.Thread):
         direct_endpoint: str = "",
         compress_over_tunnel: bool = False,
         budget: _BufferBudget | None = None,
+        is_running: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__(name="ArgusStreamWorker", daemon=True)
+        # Whether the MDA is still running (see _NO_END_SIGNAL_S); called on
+        # this thread. None, or an error calling it, counts as running.
+        self._is_running = is_running
         self._session_id = session_id
         self._endpoints = endpoints or [DEFAULT_BIND_ADDR]
         self._direct_endpoint = direct_endpoint
@@ -668,13 +717,27 @@ class _RunWorker(threading.Thread):
         self._next_frame_index = 0
         self._finish_event = threading.Event()
         self._abort_event = threading.Event()
-        self._finish_reason: SessionEndReason = REASON_COMPLETE
+        # SESSION_END's reason and its "detail" (sent when set; see finish()),
+        # in one attribute: finish() runs on more than one thread.
+        self._finish: tuple[SessionEndReason, str] = (REASON_COMPLETE, "")
+        # Whether submit() has logged that it refuses volumes (once per run).
+        self._refusing = False
 
     def submit(self, volume: Volume) -> int:
         """Queue one completed volume (or slab) for sending.
 
-        Returns its ``frame_index``.
+        Returns its ``frame_index``, or -1 if the volume is refused: once this
+        run's sender has stopped streaming (failed, paused) or its thread has
+        ended, nothing would ever take it off the queue, so it is dropped
+        instead (the local save has it). Never raises for that.
         """
+        if (
+            self.paused.is_set()
+            or self.error
+            or (self.ident is not None and not self.is_alive())
+        ):
+            self._refuse()
+            return -1
         frame_index = self._next_frame_index
         self._next_frame_index += 1
         header: FrameHeader = {
@@ -697,12 +760,41 @@ class _RunWorker(threading.Thread):
             header["nz"] = volume.nz
         payload = volume.array.tobytes()
         self._to_send.put((frame_index, header, payload))
+        if self.paused.is_set() or (self.ident is not None and not self.is_alive()):
+            # The sender stopped while this was being queued, after it had
+            # emptied the queue: empty it again.
+            self._drop_queued()
         return frame_index
 
-    def finish(self, reason: SessionEndReason = REASON_COMPLETE) -> None:
-        """Request a graceful stop: drain and fully ACK before SESSION_END."""
+    def _refuse(self) -> None:
+        """Stop the acquisition side queueing for this run; say so once."""
+        self.paused.set()  # frameReady then stops assembling for it
+        if not self._refusing:
+            self._refusing = True
+            logger.warning(
+                "Argus stream: this run's sender is not running (%s); its "
+                "volumes are dropped, not queued. The local save is unaffected.",
+                self.error or ("paused" if self.is_alive() else "thread ended"),
+            )
+        self._drop_queued()  # and what slipped in before it stopped
+
+    def _drop_queued(self) -> None:
+        """Release every volume still waiting in the send queue."""
+        while True:
+            try:
+                self._to_send.get_nowait()
+            except queue.Empty:
+                break
+
+    def finish(
+        self, reason: SessionEndReason = REASON_COMPLETE, detail: str = ""
+    ) -> None:
+        """Request a graceful stop: drain and fully ACK before SESSION_END.
+
+        ``detail``, if given, goes with SESSION_END as the reason in words.
+        """
         if not self.paused.is_set():
-            self._finish_reason = reason
+            self._finish = (reason, detail)
         self._finish_event.set()
 
     def abort(self) -> None:
@@ -722,13 +814,22 @@ class _RunWorker(threading.Thread):
         the route taken, and when SESSION_START was sent (for the
         clock-offset round trip). A direct answer is left unread for the main
         loop, which also takes the clock offset and features from it.
+
+        Raises if a link can't be opened (a malformed endpoint says which
+        setting gave it); no socket is left open then.
         """
         start = pack_message(MSG_SESSION_START, self._session_id, self._header)
         if self._direct_endpoint:
+            _check_endpoint(self._direct_endpoint, "direct_endpoint")
             link = _Link(0, self._direct_endpoint, self._session_id)
-            sent_s = time.time()
-            link.sock.send_multipart(start)
-            if link.sock.poll(int(_DIRECT_HANDSHAKE_S * 1000)):
+            try:
+                sent_s = time.time()
+                link.sock.send_multipart(start)
+                answered = link.sock.poll(int(_DIRECT_HANDSHAKE_S * 1000))
+            except Exception:
+                link.close()
+                raise
+            if answered:
                 return link, "direct", sent_s
             link.close()
             logger.warning(
@@ -737,21 +838,62 @@ class _RunWorker(threading.Thread):
                 self._direct_endpoint,
                 _DIRECT_HANDSHAKE_S,
             )
+        _check_endpoint(self._endpoints[0], "local_port")
         link = _Link(0, self._endpoints[0], self._session_id)
-        sent_s = time.time()
-        link.sock.send_multipart(start)
+        try:
+            sent_s = time.time()
+            link.sock.send_multipart(start)
+        except Exception:
+            link.close()
+            raise
         return link, "SSH tunnel", sent_s
 
+    def _mda_running(self) -> bool:
+        """Whether the MDA still runs; True when that can't be told."""
+        if self._is_running is None:
+            return True
+        try:
+            return bool(self._is_running())
+        except Exception:
+            return True  # never end a run on a guess
+
+    def _stop_for_failure(self, exc: BaseException) -> str:
+        """Stop this run streaming because its sender failed; return why.
+
+        Sets ``paused`` so the acquisition thread stops assembling for it,
+        and releases every queued volume (the local save has them).
+        """
+        detail = f"{type(exc).__name__}: {exc}"[:500]
+        self.error = detail
+        self.paused.set()
+        logger.error(
+            "Argus stream sender failed; this run stops streaming (%s)",
+            detail,
+            exc_info=exc,
+        )
+        self._drop_queued()
+        return detail
+
     def run(self) -> None:
-        self._emit(StreamState.CONNECTING, "")
         sid = self._session_id
-        link0, route, start_sent_s = self._start_session()
+        try:
+            self._emit(StreamState.CONNECTING, "")
+            link0, route, start_sent_s = self._start_session()
+        except Exception as exc:
+            # Before 2026-12 this was outside every try: the thread ended
+            # silently, the label stayed "connecting…" and each volume of the
+            # run piled up in _to_send. No link is open, so no SESSION_END
+            # can go.
+            detail = self._stop_for_failure(exc)
+            if self._budget is not None:
+                self._budget.forget(self)
+            self._emit(StreamState.ERROR, _failed_label(detail))
+            return
         n_links = len(self._endpoints)
         endpoints = (
             [self._direct_endpoint] * n_links if route == "direct" else self._endpoints
         )
         links = [link0]
-        self._emit(StreamState.STREAMING, route)
 
         unacked: dict[int, tuple[FrameHeader, bytes]] = {}
         unacked_bytes = 0
@@ -798,6 +940,12 @@ class _RunWorker(threading.Thread):
         alarm_since: float | None = None
         heartbeat_at = float("-inf")
         log_sent_at = float("-inf")
+        # planes_seen when this loop last looked, when it last grew, and since
+        # when the MDA has been seen stopped without a break (the
+        # no-end-of-run-signal fallback's clocks, see _NO_END_SIGNAL_S).
+        planes_looked = 0
+        plane_at = started_at
+        stopped_at: float | None = None
 
         def up_links() -> list[_Link]:
             return [link for link in links if link.up]
@@ -948,7 +1096,7 @@ class _RunWorker(threading.Thread):
         def pause(total: int, why: str, status: str = "") -> None:
             nonlocal unacked_bytes
             self.paused.set()
-            self._finish_reason = REASON_PAUSED
+            self._finish = (REASON_PAUSED, "")
             self._finish_event.set()
             unacked.clear()
             pending.clear()
@@ -1058,32 +1206,17 @@ class _RunWorker(threading.Thread):
             except), sent no SESSION_END, and the label went back to "idle".
             """
             nonlocal end_link
-            detail = f"{type(exc).__name__}: {exc}"[:500]
-            self.error = detail
-            self.paused.set()  # the acquisition thread stops assembling for it
-            logger.error(
-                "Argus stream sender failed; this run stops streaming (%s)",
-                detail,
-                exc_info=exc,
-            )
-            while True:
-                try:
-                    self._to_send.get_nowait()
-                except queue.Empty:
-                    break
+            detail = self._stop_for_failure(exc)
             try:
                 flush_log(force=True)
                 end = {"reason": REASON_CLIENT_ERROR, "detail": detail}
                 end_link = send(pack_message(MSG_SESSION_END, sid, end))  # type: ignore[arg-type]
             except Exception:
                 logger.exception("Could not tell Argus the stream sender failed")
-            self._emit(
-                StreamState.ERROR,
-                f"stream sender failed ({detail}); local save continues -- "
-                "send this run from it",
-            )
+            self._emit(StreamState.ERROR, _failed_label(detail))
 
         try:
+            self._emit(StreamState.STREAMING, route)
             while True:
                 if self._abort_event.is_set():
                     break
@@ -1128,6 +1261,34 @@ class _RunWorker(threading.Thread):
                         last_ack_time = now if unacked else last_ack_time
                         logger.info("Argus link %d up (%s)", link.index, link.endpoint)
 
+                # The run is over but no end-of-run signal came: end it here
+                # (see _NO_END_SIGNAL_S). Never before its first plane, and
+                # only once the MDA has stayed stopped, with no plane, for the
+                # whole period: a cancel or teardown sends its signal sooner.
+                if self.planes_seen != planes_looked:
+                    planes_looked, plane_at = self.planes_seen, now
+                if (
+                    planes_looked
+                    and not self._finish_event.is_set()
+                    and not self._mda_running()
+                ):
+                    if stopped_at is None:
+                        stopped_at = now
+                else:
+                    stopped_at = None
+                if (
+                    stopped_at is not None
+                    and now - max(plane_at, stopped_at) >= _NO_END_SIGNAL_S
+                ):
+                    logger.warning(
+                        "Argus stream: the MDA has been stopped for %.0f s (%.0f s "
+                        "after this run's last plane) without an end-of-run "
+                        "signal; ending the run",
+                        now - stopped_at,
+                        now - plane_at,
+                    )
+                    self.finish(REASON_CLIENT_ABORT, _NO_END_SIGNAL_DETAIL)
+
                 ending = self._finish_event.is_set() and not unacked and not pending
                 if end_confirmed:
                     break
@@ -1141,11 +1302,11 @@ class _RunWorker(threading.Thread):
                         break
                     if due:
                         flush_log(force=True)
-                        carrier = send(
-                            pack_message(
-                                MSG_SESSION_END, sid, {"reason": self._finish_reason}
-                            )
-                        )
+                        end_reason, end_detail = self._finish
+                        end_header: dict[str, Any] = {"reason": end_reason}
+                        if end_detail:
+                            end_header["detail"] = end_detail
+                        carrier = send(pack_message(MSG_SESSION_END, sid, end_header))
                         if carrier is not None:
                             end_link, end_sent_at = carrier, now
                             end_tries += 1
@@ -1411,6 +1572,14 @@ class ArgusStreamSession:
         # (shape, z step, dtype) of the last PREPARE and when it went out.
         self._last_prepare: tuple[tuple, float] | None = None
 
+    def _mda_is_running(self) -> bool:
+        """``mmc.mda.is_running()``, for a run's sender thread.
+
+        True while a run is paused too (pymmcore-plus counts a paused run as
+        running).
+        """
+        return bool(self._mmc.mda.is_running())
+
     def _emit_state(self, state: StreamState, detail: str) -> None:
         if self._on_state_changed is not None:
             self._on_state_changed(state, detail)
@@ -1541,11 +1710,19 @@ class ArgusStreamSession:
             direct_endpoint=argus.direct_endpoint,
             compress_over_tunnel=argus.compress_over_tunnel,
             budget=self._budget,
+            is_running=self._mda_is_running,
         )
         owner.append(self._worker)
         self._all_workers = [w for w in self._all_workers if w.is_alive()]
         self._all_workers.append(self._worker)
-        self._worker.start()
+        try:
+            self._worker.start()
+        except Exception as exc:
+            # No thread will drain this run's queue: stop the acquisition side
+            # queueing for it, and say so (the slot wrapper logs the error).
+            self._worker.paused.set()
+            on_state(StreamState.ERROR, _failed_label(f"{type(exc).__name__}: {exc}"))
+            raise
 
     def _submit_if_complete(
         self, frame: np.ndarray, event: useq.MDAEvent, meta: FrameMetaV1
