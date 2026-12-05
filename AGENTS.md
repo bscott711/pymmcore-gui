@@ -93,6 +93,7 @@ awareness, consider the lower-level library instead (the user's forks only). Rev
 
 ## Deploy (rig facts as of 2026-11-07/08 records, not verified 2026-12-04)
 
+- The rig plan (the desktop icon runs main with EPI from a dedicated `rig` branch, switch, rollback, checks): [docs/rig-deploy.md](docs/rig-deploy.md); nothing in it has been run on the rig yet.
 - A merged PR is not a deploy, and nothing reaches the rig until the user says so. The rig pulls the branch it has
   checked out at every launch (`feat/piezo-camera-only` per those records, at `17d686d` on 2026-11-08), so whoever pushes
   to that GitHub branch deploys at the next launch (RIG-01); local refs show it moved to `81d7789` after 2026-11-08. Never
