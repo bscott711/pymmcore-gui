@@ -1,0 +1,444 @@
+"""Build the ``<store>/.acquisition.json`` record written once at the start of a run.
+
+The file answers "with which timing, readout, settle, versions, config and
+settings was this dataset acquired". It is built in two halves:
+
+* :func:`build_engine_record` runs at the end of an ASI engine's
+  ``setup_sequence`` and rides in ``summary["extra"]["acquisition"]``. It holds
+  what only the engine knows (the slice timing it planned, its readout and the
+  readout's source, hardware constants, settings, versions, the pixel size).
+* :func:`build_start_text` runs in :class:`~pymmcore_gui._async_writer.AsyncWriter`
+  at ``sequenceStarted`` and adds the time anchors, the summary metadata, the
+  original sequence and, for a spectral store, its crop rectangle. It returns the
+  file's text.
+
+Every part is built on its own and guarded: a part that cannot be built is left
+out and named in the file's ``errors`` list, the rest is still written. Nothing
+here touches a device: every value comes from Python state, the summary metadata
+(device values are the core's cached ones), the settings and the installed
+packages. The only I/O is reading the loaded ``.cfg`` file once for its hash.
+
+Keys of the file (``"schema": 1``; a key is absent when its part was left out):
+
+- ``errors`` (list of str): the parts that could not be built.
+- ``engine``: engine class, device labels, slices per volume, setup exposure.
+- ``timing``: the slice timing as planned at setup. ``mode``, ``readout_ms`` and
+  ``readout_source`` (``override``, ``camera_reported`` or ``fallback``),
+  ``settings`` (the timing settings used), ``applied_at_setup`` (the timing the
+  card was programmed with), and ``channels``: per sequence channel the planned
+  timing (every field of ``SliceTiming``, ``slice_period_ms``, ``volume_ms``),
+  whether the laser is held on, and ``laser_on_ms_per_plane`` with
+  ``laser_on_vs_pulsed``. All Rows refits per volume and channel and after the
+  cameras arm, so this is the plan at setup, not a log of every volume.
+- ``galvo_card_cached``: the cached ``FilterFreq*`` values of the galvo card, if
+  the summary has them (a cached value, not a device read).
+- ``software``: versions of pymmcore-gui, opym (with its pinned commit),
+  pymmcore-plus, useq-schema and CRISPy, and the Python version.
+- ``hardware``: the loaded cfg path and sha256, and ``HardwareConstants``.
+- ``settings``: the settings sections as the app holds them.
+- ``pixel_size``: the pixel size in the summary metadata and where it came from.
+- ``started``: wall-clock UTC ISO time, ``time.time()``, ``time.monotonic()`` and
+  ``time.perf_counter()`` taken when this store's ``sequenceStarted`` ran.
+- ``sequence``: the original ``useq.MDASequence`` as JSON.
+- ``spectral``: for a spectral crop store, the store's channel and every ready
+  channel's name, camera, laser preset and rect.
+- ``summary``: the summary metadata the engine built, without ``mda_sequence``
+  (see ``sequence``) and ``extra.acquisition`` (this record).
+"""
+
+from __future__ import annotations
+
+import dataclasses
+import functools
+import hashlib
+import importlib.metadata
+import json
+import logging
+import math
+import re
+import sys
+import time
+from collections.abc import Mapping
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+from pymmcore_plus.metadata.serialize import to_builtins
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    import useq
+
+logger = logging.getLogger(__name__)
+
+# Sidecar holding the record of how the run was acquired. Written once at
+# sequence start, never rewritten (see ``AsyncWriter._write_acquisition_sidecar``).
+ACQUISITION_NAME = ".acquisition.json"
+
+SCHEMA = 1
+
+# Packages whose installed version goes into ``software``.
+_PACKAGES = ("pymmcore-gui", "opym", "pymmcore-plus", "useq-schema", "CRISPy")
+
+# Settings sections stored in ``settings`` (as ``SettingsV1`` attribute names).
+_SETTINGS_SECTIONS = (
+    "spim_timing",
+    "galvo",
+    "spectral",
+    "mda_writer",
+    "focus",
+    "argus_stream",
+)
+
+_MISSING = object()
+
+
+def _finite(value: Any) -> Any:
+    """Return *value* with every non-finite float replaced by None (strict JSON)."""
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {str(k): _finite(v) for k, v in value.items()}
+    if isinstance(value, list | tuple):
+        return [_finite(v) for v in value]
+    return value
+
+
+def json_safe(value: Any) -> Any:
+    """Return *value* as plain JSON types; raise if it cannot be converted."""
+    safe = _finite(to_builtins(value))
+    json.dumps(safe, allow_nan=False)  # raises for anything left that is not JSON
+    return safe
+
+
+def _guarded(errors: list[str], name: str, build: Callable[[], Any]) -> Any:
+    """Run *build*; on failure note it in *errors*, warn, and return ``_MISSING``."""
+    try:
+        return json_safe(build())
+    except Exception as exc:
+        errors.append(f"{name}: {exc!r}")
+        logger.warning(
+            "acquisition record: part %r left out (%r)", name, exc, exc_info=True
+        )
+        return _MISSING
+
+
+def _add(
+    record: dict[str, Any],
+    errors: list[str],
+    name: str,
+    build: Callable[[], Any],
+) -> None:
+    """Set ``record[name]`` to the guarded result of *build*; skip None / failure."""
+    value = _guarded(errors, name, build)
+    if value is not _MISSING and value is not None:
+        record[name] = value
+
+
+# ----------------------------------------------------------------------
+# engine half
+# ----------------------------------------------------------------------
+
+
+def _held_on(engine: Any, config: str) -> bool:
+    """Whether a channel on laser preset *config* is held on for the volume.
+
+    The same rule as the engine's ``_shutter_gated_bncs`` (a shutter-gated
+    wavelength is among the lasers the preset drives), worked out from the
+    hardware constants only, so no device or core is read.
+    """
+    hw = engine.hw
+    if not hw.laser_open_full_stack:
+        return False
+    if config == hw.all_lasers_preset:
+        active = set(hw.laser_bnc_addr)
+    elif config in hw.laser_bnc_addr:
+        active = {config}
+    else:
+        return False
+    return bool(active & set(hw.shutter_gated_wavelengths))
+
+
+def _channel_timing(engine: Any, channel: Any) -> dict[str, Any]:
+    """The planned slice timing for one sequence channel, with its light time."""
+    exposure = float(channel.exposure) if channel.exposure else engine._exposure_ms
+    held_on = _held_on(engine, channel.config)
+    timing = engine._timing_for(exposure, held_on)
+    n_slices = engine._num_slices
+    entry: dict[str, Any] = {
+        "config": channel.config,
+        "group": channel.group,
+        **dataclasses.asdict(timing),
+        "slice_period_ms": timing.slice_period_ms,
+        "volume_ms": timing.volume_ms(n_slices),
+        "text": timing.describe(n_slices),
+    }
+    # Laser light the sample sees per plane: a pulsed laser is on for its pulse;
+    # a held-on laser is on for the whole slice period. Excludes the
+    # ``shutter_open_settle_ms`` opening lead per volume (see ``hardware``).
+    on_ms = timing.slice_period_ms if held_on else timing.laser_pulse_ms
+    entry["laser_on_ms_per_plane"] = on_ms
+    entry["laser_on_vs_pulsed"] = (
+        on_ms / timing.laser_pulse_ms if timing.laser_pulse_ms > 0 else None
+    )
+    return entry
+
+
+def _timing_part(engine: Any, sequence: useq.MDASequence) -> dict[str, Any] | None:
+    cfg = getattr(engine, "_timing_cfg", None)
+    if cfg is None:  # an engine without the slice-timing model (stationary)
+        return None
+    applied = getattr(engine, "_applied_timing", None)
+    n_slices = engine._num_slices
+    return {
+        "mode": cfg.mode,
+        "readout_ms": engine._readout_ms,
+        "readout_source": engine._readout_source,
+        "settings": cfg.model_dump(mode="json"),
+        "applied_at_setup": None if applied is None else dataclasses.asdict(applied),
+        "applied_at_setup_text": (
+            None if applied is None else applied.describe(n_slices)
+        ),
+        "num_slices": n_slices,
+        "shutter_open_settle_ms": engine.hw.shutter_open_settle_ms,
+        "channels": [_channel_timing(engine, ch) for ch in sequence.channels],
+        "note": (
+            "Planned at setup from the readout above. All Rows refits per volume "
+            "and channel, and after the cameras arm if they report another readout."
+        ),
+    }
+
+
+def _engine_part(engine: Any) -> dict[str, Any]:
+    hw = engine.hw
+    return {
+        "class": type(engine).__name__,
+        "galvo_label": hw.galvo_a_label,
+        "piezo_label": hw.piezo_a_label,
+        "num_slices": engine._num_slices,
+        "exposure_ms": engine._exposure_ms,
+    }
+
+
+def _filter_freq_part(engine: Any, summary: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Cached ``FilterFreq*`` values of the galvo card from the summary, if any."""
+    label = engine.hw.galvo_a_label
+    for device in summary.get("devices", ()):
+        if device.get("label") != label:
+            continue
+        values = {
+            p["name"]: p.get("value")
+            for p in device.get("properties", ())
+            if str(p.get("name", "")).startswith("FilterFreq")
+        }
+        if values:
+            return {
+                "device": label,
+                "values": values,
+                "source": "summary metadata (cached value, not a device read)",
+            }
+    return None
+
+
+@functools.cache
+def _software() -> dict[str, Any]:
+    versions: dict[str, Any] = {}
+    for name in _PACKAGES:
+        try:
+            dist = importlib.metadata.distribution(name)
+        except importlib.metadata.PackageNotFoundError:
+            continue
+        entry: dict[str, Any] = {"version": dist.version}
+        try:
+            direct = json.loads(dist.read_text("direct_url.json") or "null")
+            commit = ((direct or {}).get("vcs_info") or {}).get("commit_id")
+            if commit:
+                entry["commit"] = commit
+        except Exception:
+            pass
+        versions[name] = entry
+    versions["python"] = {"version": sys.version.split()[0]}
+    return versions
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _hardware_part(engine: Any, summary: Mapping[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {"constants": dataclasses.asdict(engine.hw)}
+    cfg = (summary.get("system_info") or {}).get("system_configuration_file")
+    if cfg:
+        out["cfg_path"] = str(cfg)
+        out["cfg_name"] = Path(str(cfg)).name
+        try:
+            out["cfg_sha256"] = _sha256(Path(str(cfg)))
+        except OSError as exc:
+            out["cfg_sha256"] = None
+            out["cfg_sha256_error"] = repr(exc)
+    return out
+
+
+def _settings_part() -> dict[str, Any]:
+    from pymmcore_gui._settings import SettingsV1
+
+    settings = SettingsV1.instance()
+    return {
+        name: getattr(settings, name).model_dump(mode="json")
+        for name in _SETTINGS_SECTIONS
+    }
+
+
+def _pixel_size_part(summary: Mapping[str, Any]) -> dict[str, Any]:
+    """The pixel size the run's consumers see, and where it comes from.
+
+    The Argus session handshake sends ``xy_pixel_size`` from the first entry of
+    the summary's ``image_infos`` (falling back to the core's pixel size); frames
+    carry the core's ``getPixelSizeUm`` taken at the worker handoff. 0.0 means no
+    pixel-size configuration is active in Micro-Manager.
+    """
+    infos = list(summary.get("image_infos") or ())
+    values = [i.get("pixel_size_um") for i in infos]
+    return {
+        "value_um": values[0] if values else None,
+        "image_infos_um": values,
+        "source": "summary metadata image_infos[0].pixel_size_um "
+        "(the value the Argus handshake sends as xy_pixel_size)",
+        "pixel_size_configs": [
+            c.get("name") for c in (summary.get("pixel_size_configs") or ())
+        ],
+    }
+
+
+def build_engine_record(
+    engine: Any, sequence: useq.MDASequence, summary: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Build the engine half of the record (see the module docstring); never raises.
+
+    Called at the end of ``setup_sequence``, after the timing has been applied.
+    Reads no device: *summary* carries the core's cached device values.
+    """
+    record: dict[str, Any] = {}
+    errors: list[str] = []
+    try:
+        _add(record, errors, "engine", lambda: _engine_part(engine))
+        _add(record, errors, "timing", lambda: _timing_part(engine, sequence))
+        _add(
+            record,
+            errors,
+            "galvo_card_cached",
+            lambda: _filter_freq_part(engine, summary),
+        )
+        _add(record, errors, "software", _software)
+        _add(record, errors, "hardware", lambda: _hardware_part(engine, summary))
+        _add(record, errors, "settings", _settings_part)
+        _add(record, errors, "pixel_size", lambda: _pixel_size_part(summary))
+    except Exception as exc:  # pragma: no cover - every part is guarded
+        errors.append(f"record: {exc!r}")
+    record["errors"] = errors
+    return record
+
+
+# ----------------------------------------------------------------------
+# writer half
+# ----------------------------------------------------------------------
+
+
+def _sanitize(label: str) -> str:
+    """Same rule as ``_multi_camera_handler._sanitize`` (file-name-safe label)."""
+    return re.sub(r"[^\w.-]+", "_", label).strip("_") or "camera"
+
+
+def _spectral_part(store_label: str) -> dict[str, Any] | None:
+    """The spectral crop channels, and which one this store holds, if any.
+
+    The spectral handler names each store's writer ``_sanitize(channel.name)``;
+    the channel (and its rect) is found by that name in the settings the run
+    started with.
+    """
+    from pymmcore_gui._settings import SettingsV1
+
+    spectral = SettingsV1.instance().spectral
+    if not spectral.enabled:
+        return None
+    channels = [
+        {
+            "name": c.name,
+            "camera": c.camera,
+            "laser_preset": c.laser_preset,
+            "rect_xywh": list(c.rect),
+        }
+        for c in spectral.channels
+        if c.rect is not None
+    ]
+    mine = [c for c in channels if _sanitize(str(c["name"])) == store_label]
+    if not mine:
+        return None
+    return {
+        "this_store": mine[0],
+        "channel_names": [c["name"] for c in channels],
+        "channels": channels,
+        "crop_camera_roi": spectral.crop_camera_roi,
+        "rect_coordinates": "full-sensor pixels (x, y, w, h)",
+    }
+
+
+def _summary_part(meta: Mapping[str, Any]) -> dict[str, Any]:
+    """The summary metadata without the sequence and this record's own copy."""
+    out = {k: v for k, v in meta.items() if k != "mda_sequence"}
+    extra = out.get("extra")
+    if isinstance(extra, Mapping):
+        out["extra"] = {k: v for k, v in extra.items() if k != "acquisition"}
+    return out
+
+
+def _started_part() -> dict[str, Any]:
+    return {
+        "utc": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
+        "time_time_s": time.time(),
+        "monotonic_s": time.monotonic(),
+        "perf_counter_s": time.perf_counter(),
+    }
+
+
+def build_start_text(
+    meta: Mapping[str, Any],
+    seq: useq.MDASequence,
+    *,
+    store_label: str,
+) -> str | None:
+    """Return the text of ``.acquisition.json``, or None if *meta* has no record.
+
+    *meta* is the run's summary metadata; the engine's half is at
+    ``meta["extra"]["acquisition"]``. Without it (a run by another engine) there
+    is nothing to write. Each part is guarded; the time anchors are taken first.
+    """
+    started = _started_part()
+    extra = meta.get("extra")
+    engine_record = extra.get("acquisition") if isinstance(extra, Mapping) else None
+    if not isinstance(engine_record, Mapping):
+        return None
+
+    record: dict[str, Any] = {"schema": SCHEMA}
+    errors: list[str] = []
+    for key, value in engine_record.items():
+        if key == "errors":
+            errors.extend(str(e) for e in value)
+        else:
+            record[key] = value
+    record["started"] = started
+    _add(
+        record,
+        errors,
+        "sequence",
+        lambda: meta["mda_sequence"] if "mda_sequence" in meta else seq,
+    )
+    _add(record, errors, "spectral", lambda: _spectral_part(store_label))
+    _add(record, errors, "summary", lambda: _summary_part(meta))
+    record["errors"] = errors
+    return json.dumps(record, indent=2, allow_nan=False) + "\n"

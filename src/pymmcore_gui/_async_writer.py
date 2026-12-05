@@ -44,6 +44,7 @@ from inspect import signature
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from pymmcore_gui._acquisition_record import ACQUISITION_NAME, build_start_text
 from pymmcore_gui._exceptions import report_background_exception
 
 if TYPE_CHECKING:
@@ -69,6 +70,10 @@ RUN_STATUS_NAME = ".run_status.json"
 # Sidecar holding the galvo scan record the run was acquired with (see
 # ``_write_galvo_sidecar``). Written once at sequence start, never rewritten.
 GALVO_SCAN_NAME = ".galvo_scan.json"
+
+# ``ACQUISITION_NAME`` (``.acquisition.json``), written once at sequence start by
+# ``_write_acquisition_sidecar``: how the run was acquired (timing, versions,
+# config, settings, time anchors).
 
 
 class ZeroFrameSaveError(RuntimeError):
@@ -154,6 +159,7 @@ class AsyncWriter:
             else:
                 method(seq)
         self._write_galvo_sidecar(meta)
+        self._write_acquisition_sidecar(seq, meta)
         self._ensure_thread()
 
     def frameReady(
@@ -373,5 +379,48 @@ class AsyncWriter:
             )
             try:
                 part.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _write_acquisition_sidecar(self, seq: useq.MDASequence, meta: object) -> None:
+        """Write ``<store>/.acquisition.json`` once, from the engine's record.
+
+        The record is ``meta["extra"]["acquisition"]``.
+
+        Same hook and thread as :meth:`_write_galvo_sidecar`: runs synchronously
+        in ``sequenceStarted`` before this writer's drain thread exists, one
+        write of the record built by :func:`~pymmcore_gui._acquisition_record.
+        build_start_text` (text and the file's keys are described there), to
+        ``.acquisition.json.part`` and then ``os.replace``. An existing file is
+        never overwritten (it holds another run's time anchors, so it always
+        differs). Does nothing without the engine's record in ``meta`` or without
+        a store directory. Never raises: any failure is one warning and the run
+        goes on unchanged.
+        """
+        store: Path | None = None
+        part: Path | None = None
+        try:
+            if not isinstance(meta, Mapping):
+                return
+            store = self._store_dir()
+            if store is None:
+                return
+            target = store / ACQUISITION_NAME
+            part = store / (ACQUISITION_NAME + ".part")
+            if target.exists():
+                logger.debug("%s already in %s; left as is", target.name, store)
+                return
+            text = build_start_text(meta, seq, store_label=self._name)
+            if text is None:
+                return
+            part.write_text(text, encoding="utf-8")
+            os.replace(part, target)
+        except Exception:
+            logger.warning(
+                "could not write %s in %s", ACQUISITION_NAME, store, exc_info=True
+            )
+            try:
+                if part is not None:
+                    part.unlink(missing_ok=True)
             except OSError:
                 pass

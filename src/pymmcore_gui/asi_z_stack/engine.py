@@ -17,6 +17,7 @@ from pymmcore_plus.metadata import (
 )
 from useq import MDAEvent, MDASequence
 
+from pymmcore_gui._acquisition_record import build_engine_record
 from pymmcore_gui._exceptions import report_background_exception
 from pymmcore_gui._settings import (
     SliceCalibrationV1,
@@ -221,6 +222,31 @@ def _attach_galvo_record(summary: Any, record: dict[str, Any] | None) -> None:
         extra["galvo_scan"] = dict(record)
     except Exception as e:
         logger.warning("Could not attach the galvo_scan record: %r", e)
+
+
+def _attach_acquisition_record(
+    summary: Any, engine: Any, sequence: MDASequence
+) -> None:
+    """Put the engine half of ``.acquisition.json`` in ``summary["extra"]``.
+
+    It goes at ``summary["extra"]["acquisition"]``.
+
+    The writer adds the rest and writes the file at ``sequenceStarted`` (see
+    :mod:`pymmcore_gui._acquisition_record`). Reads no device. Tolerates a summary
+    that is not a dict and a non-dict ``extra``; never raises.
+    """
+    if not isinstance(summary, dict):
+        return
+    try:
+        extra = summary.setdefault("extra", {})
+        if not isinstance(extra, dict):
+            logger.warning(
+                "Summary metadata 'extra' is not a dict; acquisition record dropped"
+            )
+            return
+        extra["acquisition"] = build_engine_record(engine, sequence, summary)
+    except Exception as e:
+        logger.warning("Could not attach the acquisition record: %r", e)
 
 
 class _ASITriggerEngineBase(MDAEngine):
@@ -1158,6 +1184,9 @@ class ASISPIMEngine(_ASITriggerEngineBase):
         # then (and for engines driven without setup, e.g. in tests).
         self._timing_cfg: SpimTimingSettingsV1 | None = None
         self._readout_ms = 0.0
+        # Where _readout_ms came from: "override", "camera_reported" or
+        # "fallback" (set by _resolve_readout_ms; recorded in .acquisition.json).
+        self._readout_source = ""
         self._applied_timing: SliceTiming | None = None
         # Galvo per-slice values an All Rows run overwrote, put back in
         # teardown (see _ALL_ROWS_GALVO_PROPS).
@@ -1231,9 +1260,12 @@ class ASISPIMEngine(_ASITriggerEngineBase):
     def _resolve_readout_ms(self, cfg: SpimTimingSettingsV1) -> float:
         """Readout time to plan with: override, camera-reported, or fallback."""
         if cfg.readout_ms_override is not None:
+            self._readout_source = "override"
             return cfg.readout_ms_override
         if (reported := self._reported_readout_ms()) is not None:
+            self._readout_source = "camera_reported"
             return reported
+        self._readout_source = "fallback"
         logger.warning(
             "Cameras haven't reported a readout time yet (Snap or Live once to "
             f"measure it); planning with {cfg.fallback_readout_ms:g} ms."
@@ -1776,6 +1808,7 @@ class ASISPIMEngine(_ASITriggerEngineBase):
         # record rides along in ``extra`` for the output handlers.
         summary = summary_metadata(self.mmcore, mda_sequence=sequence)
         _attach_galvo_record(summary, self._galvo_record)
+        _attach_acquisition_record(summary, self, sequence)
         return summary
 
     def _teardown_step(
@@ -2097,6 +2130,7 @@ class ASIStationaryTriggerEngine(_ASITriggerEngineBase):
             logger.warning(f"Could not build the galvo_scan record: {e!r}")
         summary = summary_metadata(self.mmcore, mda_sequence=sequence)
         _attach_galvo_record(summary, self._galvo_record)
+        _attach_acquisition_record(summary, self, sequence)
         return summary
 
     def teardown_sequence(self, sequence: MDASequence) -> None:
