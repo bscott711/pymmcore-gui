@@ -121,6 +121,9 @@ allow-direct-references = true
 mmgui = "pymmcore_gui.__main__:main"
 microscope-control = "pymmcore_gui.asi_z_stack.__main__:main"
 
+[project.entry-points."pymmcore_gui.plugins"]
+galvo-calibration = "pymmcore_gui.galvo_calibration.plugin:install"
+
 [project.urls]
 homepage = "https://github.com/tlambert03/pymmcore-gui"
 repository = "https://github.com/tlambert03/pymmcore-gui"

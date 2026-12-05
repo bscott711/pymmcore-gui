@@ -298,6 +298,9 @@ Install the plugin package into the same environment as pymmcore-gui and
 configuration is loaded. A plugin that fails to load is logged and reported as
 a warning; the GUI and other plugins keep going.
 
+This repo ships one: **Plugins > Galvo Slice Calibration** measures the galvo slice slope with the XY stage as ruler and stores it
+only when you confirm; see [docs/galvo-slice-calibration.md](./docs/galvo-slice-calibration.md).
+
 ## Prior Work
 
 This project builds upon several prior efforts in the Python microscopy
