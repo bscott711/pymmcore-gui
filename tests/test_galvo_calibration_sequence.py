@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import MagicMock
 
 import numpy as np
@@ -28,6 +28,7 @@ from pymmcore_gui.galvo_calibration.analysis import (
     DESCENDING_SWEEP_NOTE,
     CalibrationFit,
     VolumeProjections,
+    fit_calibration,
 )
 from pymmcore_gui.galvo_calibration.sequence import (
     HARD_MOVE_LIMIT_UM,
@@ -363,7 +364,8 @@ def test_a_descending_sweep_record_reaches_the_result_as_an_unconfirmed_sign(
     )
     assert result.warnings[0] == DESCENDING_SWEEP_NOTE
     assert result.fit.deg_per_plane == pytest.approx(0.4 / (N_PLANES - 1))
-    saved = json.loads((result.run_dir / "result.json").read_text())  # type: ignore[union-attr]
+    assert result.run_dir is not None
+    saved = json.loads((result.run_dir / "result.json").read_text())
     assert saved["fit"]["geometry"]["row_sign_confirmed"] is False
 
 
@@ -624,7 +626,7 @@ def test_a_raising_progress_callback_does_not_stop_the_run(
 
 def _user_sequence() -> useq.MDASequence:
     return useq.MDASequence(
-        channels=[useq.Channel(config="488nm", group="Lasers", exposure=20.0)],
+        channels=(useq.Channel(config="488nm", group="Lasers", exposure=20.0),),
         z_plan=useq.ZRangeAround(range=40.0, step=0.5),
     )
 
@@ -689,7 +691,8 @@ def test_a_foreign_acquisition_started_between_volumes_is_reported(
         # ... and the user's acquisition was not cancelled by the calibration
         assert user_thread.is_alive()
         assert rig.core.mda.is_running()
-        run = json.loads((result.run_dir / "run.json").read_text())  # type: ignore[union-attr]
+        assert result.run_dir is not None
+        run = json.loads((result.run_dir / "run.json").read_text())
         assert run["restored_ok"] is False
         assert run["restore"][-1]["step"] == "foreign_acquisition"
     finally:
@@ -738,7 +741,8 @@ def test_run_mda_raising_for_another_reason_keeps_its_text(
         calls["n"] += 1
         if calls["n"] == 3:
             raise RuntimeError("the engine refused the sequence")
-        return real(events, output=output)
+        thread: threading.Thread = real(events, output=output)
+        return thread
 
     rig.core.run_mda = run_mda
     result = _run(rig, _plan(tmp_path))
@@ -802,6 +806,52 @@ def _run_without_join(rig: Any, plan: CalibrationPlan, **kwargs: Any) -> Calibra
     return _sequence(rig, plan, **kwargs).run()
 
 
+def test_a_cancel_during_a_volume_that_ignores_it_stops_within_the_worst_case(
+    rig: Any, tmp_path: Path
+) -> None:
+    """Cancel to restored is two joins plus the restore, not the volume timeout."""
+    hold = threading.Event()
+    rig.pause_at = (1, 20)
+    rig.wait_for_cancel = lambda timeout=10.0: hold.wait(30)  # ignores the cancel
+    join_s = 0.5
+    volume_timeout_s = 12.0
+    # WORST_CASE_STOP_S = 2 joins + a margin, scaled to the injected join
+    bound_s = 2 * join_s + 2.0
+    seq = _sequence(
+        rig,
+        _plan(tmp_path),
+        volume_timeout_s=volume_timeout_s,
+        join_timeout_s=join_s,
+    )
+    box: dict[str, CalibrationRun] = {}
+    worker = threading.Thread(target=lambda: box.update(result=seq.run()))
+    worker.start()
+    try:
+        assert rig.paused.wait(20)
+        t_cancel = time.monotonic()
+        seq.cancel()
+        worker.join(volume_timeout_s * 4)
+        took = time.monotonic() - t_cancel
+        assert not worker.is_alive()
+        assert took <= bound_s, f"stop took {took:.2f} s, bound {bound_s:g} s"
+        assert took < volume_timeout_s / 2  # not the volume's own timeout
+        result = box["result"]
+        assert result.status == "failed"
+        assert "did not stop" in result.error
+        steps = {s.step: s for s in result.restore}
+        assert steps["acquisition"].ok is False
+        assert f"did not stop within {join_s:g} s" in steps["acquisition"].detail
+        assert all(s.ok for n, s in steps.items() if n != "acquisition")
+        assert result.restored_ok is False
+        assert rig.restored() == []
+        assert [e for e in rig.core.log if e[0] == "lasers_off"]
+    finally:
+        hold.set()
+        seq.cancel()
+        worker.join(30)
+        rig.join_threads()
+
+
 def test_cancel_inside_the_stage_wait(rig: Any, tmp_path: Path) -> None:
     box: dict[str, Any] = {}
     real = rig.core.waitForDevice
@@ -855,9 +905,33 @@ def test_a_locked_run_json_after_a_volume_is_a_warning_not_the_end(
     assert "after volume 1" in updates[0] and "the measurement continues" in updates[0]
     _assert_rig_restored(rig, result)
     # the final write still happened and holds every volume
-    run = json.loads((result.run_dir / "run.json").read_text())  # type: ignore[union-attr]
+    assert result.run_dir is not None
+    run = json.loads((result.run_dir / "run.json").read_text())
     assert run["status"] == "completed" and len(run["volumes"]) == 6
     assert run["finished_at"]
+
+
+def test_a_failed_final_run_json_write_is_a_warning_of_the_run(
+    rig: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = storage.write_json_atomic
+
+    def locked(path: Any, data: Any, **kwargs: Any) -> None:
+        if Path(path).name == "run.json" and data["finished_at"]:
+            raise PermissionError(13, "the file is in use", str(path))
+        real(path, data, **kwargs)
+
+    monkeypatch.setattr(storage, "write_json_atomic", locked)
+    result = _run(rig, _plan(tmp_path, move_distances_um=(10.0,)))
+    assert result.status == "completed", result.error
+    final = [w for w in result.warnings if "Could not write the final run.json" in w]
+    assert len(final) == 1
+    assert "the file is in use" in final[0] and "cannot be accepted" in final[0]
+    # the folder says so too: the last run.json is the one of the last volume
+    assert result.run_dir is not None
+    run = json.loads((result.run_dir / "run.json").read_text())
+    assert not run["finished_at"] and run["status"] != "completed"
+    _assert_rig_restored(rig, result)
 
 
 def test_a_run_that_fails_on_a_locked_rename_is_not_a_crash(
@@ -886,7 +960,7 @@ def test_every_file_of_a_run_is_strict_json_and_measured_at_is_set(
     import dataclasses
     import math
 
-    real_fit = storage.fit_calibration
+    real_fit = fit_calibration
 
     def with_nonfinite(*args: Any, **kwargs: Any) -> CalibrationFit:
         fit = real_fit(*args, **kwargs)
@@ -978,7 +1052,8 @@ def test_opm_mode_problem_without_the_module_or_with_a_broken_one(
         assert opm_mode_problem() is None
     assert "mode file unreadable" in caplog.text
     # the module is absent (a build without the EPI mode): ImportError -> None
-    monkeypatch.setitem(sys.modules, "pymmcore_gui.epi._mode", None)  # type: ignore[arg-type]
+    modules = cast("dict[str, Any]", sys.modules)
+    monkeypatch.setitem(modules, "pymmcore_gui.epi._mode", None)
     assert opm_mode_problem() is None
     # a module without the expected names: any other error -> None
     broken = type(sys)("pymmcore_gui.epi._mode")
@@ -989,8 +1064,9 @@ def test_opm_mode_problem_without_the_module_or_with_a_broken_one(
 def test_opm_mode_problem_without_a_module_in_this_tree(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    modules = cast("dict[str, Any]", sys.modules)
     for name in ("pymmcore_gui.epi", "pymmcore_gui.epi._mode"):
-        monkeypatch.setitem(sys.modules, name, None)  # type: ignore[arg-type]
+        monkeypatch.setitem(modules, name, None)
     assert opm_mode_problem() is None
 
 

@@ -945,7 +945,13 @@ def _wls(
     cov = np.linalg.inv(a.T @ a)
     res = y - design @ beta
     chi2 = float(np.sum(w * res**2))
-    return beta, cov, res, chi2, design.shape[0] - design.shape[1]
+    return (
+        np.asarray(beta, dtype=np.float64),
+        np.asarray(cov, dtype=np.float64),
+        np.asarray(res, dtype=np.float64),
+        chi2,
+        design.shape[0] - design.shape[1],
+    )
 
 
 #: Above this relative change of the step (0.005 = 0.5 %) by the tilt correction
@@ -1191,7 +1197,9 @@ def fit_calibration(
         warns.append(
             f"For information: the stage plane is tilted by {tilt_deg:.2f} deg and "
             f"the tilt correction changes the step by {100 * correction_rel:.2f} %; "
-            "level the sample to make the result independent of this correction."
+            "level the sample to make the result independent of this correction. "
+            "If this camera were mounted mirrored the result would be "
+            f"{step_opp / float(deg_per_plane):.2f} um/deg."
         )
     if se_step > se_warn_rel * d0.step:
         warns.append(

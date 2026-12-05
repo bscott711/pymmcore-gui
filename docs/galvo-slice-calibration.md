@@ -9,9 +9,9 @@ The ASI SPIM engine builds a z-stack by sweeping a galvo mirror. The requested s
 with the **slice slope**, the um of sample z that one degree of mirror angle gives: `angle = z / slope`. The nominal
 slope is 100 um per degree. If the true slope is below the one in use, say 91 um per degree against 100, the mirror turns
 too little for every requested step: the real step is 9 % smaller than requested (91 / 100 - 1 = -9 %). A volume that is
-treated as having the requested step is then 9.9 % too long in the sample (100 / 91 - 1 = +9.9 %), which shows up in
-distances, deconvolution and any 3-D measurement. The panel measures the true slope on the rig and, when you confirm,
-makes every later acquisition use it.
+treated as having the requested step is then reconstructed 9.9 % longer than the sample along the scan axis
+(100 / 91 - 1 = +9.9 %), which shows up in distances, deconvolution and any 3-D measurement. The panel measures the
+true slope on the rig and, when you confirm, makes every later acquisition use it.
 
 ## The method
 
@@ -55,7 +55,10 @@ The exact procedure on the rig is kept with the run notes. The generic steps:
    failed too, and reports each step. If a step failed, the result starts with "CHECK THE RIG" and says which, in plain
    words (a stage that did not come back, a volume that did not stop, another acquisition that ran under the restore):
    look at the rig before doing anything else. Closing the panel or the main window during a run cancels it and waits
-   for the restore, up to a bit more than the longest the restore can take.
+   for the restore. A volume that does not obey the cancel is given 30 s to stop, then the restore asks it again for
+   30 s, and puts everything else back in at most 30 s more: at most 90 s from the cancel (the window waits 95 s and
+   says "Cancelling, restoring the rig..." meanwhile). If the volume still has not stopped by then, the restore reports
+   the step `acquisition` as failed and the run says CHECK THE RIG.
 7. Read the result (below). **Accept...** is only enabled when a run completed with a fit (or a loaded folder has one),
    nothing forbids accepting it, and no acquisition runs. A result that cannot be accepted says why in the result area
    under "Accept is not possible" (not only in a tooltip): when it depends on an unconfirmed tilt sign (see **The tilt
@@ -108,7 +111,7 @@ says so.
   1 % of the step, a tilt correction above 0.5 % (informational: level the sample), and the tilt sign warning (below). A
   warning does not block Accept, except the tilt sign warning; the others are listed again in the confirmation.
 - **Status**: completed, cancelled or failed (with the error). Only a completed run, or a loaded folder with a fit, can be
-  accepted.
+  accepted; for a loaded folder, the folder's own run must also have completed with nothing missing.
 - Both **candidate slopes** when the result depends on the tilt sign, and every warning of the fit.
 - The **restore report** and the **run folder** path (the text can be selected and copied).
 
@@ -123,9 +126,10 @@ ways). It was established in two ways. The production deskew passes the planes i
 unflipped and shifts later planes toward smaller x for every channel (`reverse = true`), and the deskewed output is
 unsheared; a wrong sign would shear a 61-plane cell by about 220 pixels, which nobody could miss. A check on raw volumes
 agrees: the covariance of plane and row positions of the puncta of 3 cells, both channels, has the sign of `-1` in
-77 to 94 % of the volumes, with plane-reversed and synthetic controls of both signs. The default `Geometry()` therefore
-has `row_sign = -1` and `row_sign_confirmed = True`, and a result measured with it is not flagged. The simulated rig of
-the tests has the same sign.
+77 to 94 % of the 300 bright spots examined in each of 6 volumes, and all 6 volumes agree, with plane-reversed and
+synthetic controls of both signs. The default `Geometry()` therefore has `row_sign = -1` and
+`row_sign_confirmed = True`, and a result measured with it is not flagged. The simulated rig of the tests has the same
+sign.
 
 **When it does not apply**: the sign was established for the default **ascending** sweep. A run whose `galvo_scan`
 record shows a **descending** sweep (a negative `amplitude_deg` or a negative `nominal_step_um`) has the other sign, and so
@@ -144,7 +148,8 @@ the row drift (the stage tilt line) is small and measure again, or analyse with 
 
 **A level sample makes the sign irrelevant.** With a confirmed sign the correction still changes the step when the stage
 is tilted; when it changes it by more than 0.5 %, the result carries one informational warning giving the stage tilt, the
-size of the correction and the advice to level the sample to make the result independent of it. That warning does not
+size of the correction, the advice to level the sample to make the result independent of it, and the slope the other
+row direction would give ("if this camera were mounted mirrored the result would be X um/deg"). That warning does not
 block Accept. With 1 degree of tilt along the scan the wrong sign would be about 2 % off in the slope.
 
 ## The run folder

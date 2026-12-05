@@ -967,8 +967,8 @@ class GalvoCalibrationPanel(QWidget):
             f"The two rulers differ by {_num(ruler_pct, '+.2f')} %.{look} "
             f"{e(RULER_SCOPE_SENTENCE)}",
             f"Scan axis to stage X {_num(fit.scan_axis_to_stage_x_deg, '.2f')} deg; "
-            f"axes {_num(fit.axes_orthogonality_deg, '.2f')} deg apart; stage tilt "
-            f"{_num(fit.stage_tilt_deg, '.2f')} deg",
+            f"axes angle {_num(fit.axes_orthogonality_deg, '.2f')} deg (90 expected); "
+            f"stage tilt {_num(fit.stage_tilt_deg, '.2f')} deg",
             *self._tilt_sign_lines(fit),
             f"Fit residual rms: {_num(fit.residual_rms_planes, '.3f')} planes, "
             f"{_num(fit.residual_rms_px, '.3f')} px",
@@ -1211,15 +1211,19 @@ class GalvoCalibrationPanel(QWidget):
         job = self._job
         if job is None or not job.alive():
             return True
+        if self._job_kind == "run":
+            # the wait below blocks the GUI thread: show why before it starts
+            self.progress_msg.setText("Cancelling, restoring the rig...")
+            self.progress_msg.repaint()
         return job.stop(self._close_wait_s if timeout_s is None else timeout_s)
 
-    def showEvent(self, a0: QShowEvent) -> None:
+    def showEvent(self, event: QShowEvent) -> None:
         """Re-read the slope in use and the presets when shown."""
-        super().showEvent(a0)
+        super().showEvent(event)
         if not self.running:
             self.refresh()
 
-    def closeEvent(self, a0: QCloseEvent) -> None:
+    def closeEvent(self, event: QCloseEvent) -> None:
         """Cancel a running calibration and wait for it (bounded)."""
         self.shutdown()
-        super().closeEvent(a0)
+        super().closeEvent(event)

@@ -201,7 +201,7 @@ def parse_when(text: str) -> datetime | None:
 
     ISO 8601 (``2026-12-04T10:15:00+01:00``, a trailing ``Z`` and a date alone are
     accepted); the result keeps the timezone it was written with and is naive when
-    it had none. None for an empty or unparseable text. Never raises.
+    it had none. None for an empty or unparsable text. Never raises.
     """
     return storage.parse_time(text)
 
@@ -448,8 +448,16 @@ def accept(
     if not out.ok:
         return out
     path = Path(run_dir).absolute() / storage.ACCEPTED_FILE
+    archived: list[Path] = []
+
+    def archive() -> None:
+        moved = _archive_existing(path)
+        if moved is not None:
+            archived.append(moved)
+
     try:
-        _archive_existing(path)
+        # the new content is written to its .part first; the old file is moved
+        # aside only when the new one is ready to go in
         storage.write_json_atomic(
             path,
             {
@@ -464,8 +472,10 @@ def accept(
                 "previous": None if out.previous is None else out.previous.model_dump(),
                 "fit": _fit_summary(fit),
             },
+            before_replace=archive,
         )
     except Exception as e:
+        _put_back(path, archived)
         return AcceptOutcome(
             True,
             out.message + f" Could not write {path}: {e}; keep the run folder.",
@@ -483,17 +493,30 @@ def accept(
     )
 
 
-def _archive_existing(path: Path) -> None:
-    """Move an existing ``accepted.json`` to ``accepted.<n>.json`` (first free n)."""
+def _archive_existing(path: Path) -> Path | None:
+    """Move an existing ``accepted.json`` to ``accepted.<n>.json`` (first free n).
+
+    Returns the new name, or None if there was nothing to move.
+    """
     if not path.exists():
-        return
+        return None
     stem, suffix = path.stem, path.suffix
     for n in range(1, 10000):
         target = path.with_name(f"{stem}.{n}{suffix}")
         if not target.exists():
             os.replace(path, target)
-            return
+            return target
     raise FileExistsError(f"no free name for the previous {path.name}")
+
+
+def _put_back(path: Path, archived: Sequence[Path]) -> None:
+    """After a failed write, move the archived file back if ``path`` is gone."""
+    if not archived or path.exists():
+        return
+    try:
+        os.replace(archived[0], path)
+    except OSError:
+        logger.warning("Could not move %s back to %s", archived[0], path)
 
 
 @dataclass
@@ -521,7 +544,8 @@ def read_accepted(path: str | Path) -> AcceptedPreview:
     required key (``format``, ``format_version``, ``accepted_at``, ``record`` and,
     in the record, ``slope_um_per_deg``, ``method``, ``measured_at``), was not made
     by :data:`METHOD_NAME`, has a slope that is not plausible, or has a
-    ``measured_at`` that is not a date or lies in the future.
+    ``measured_at`` that is not a usable date or lies in the future, or an
+    uncertainty that is neither absent nor a finite number >= 0.
     """
     file = Path(path)
     if file.is_dir():
@@ -587,8 +611,25 @@ def read_accepted(path: str | Path) -> AcceptedPreview:
         when = parse_when(rec.measured_at)
         if when is None:
             probs.append(f"The measurement time {rec.measured_at!r} is not a date.")
-        elif when.astimezone() > datetime.now().astimezone() + FUTURE_TOLERANCE:
-            probs.append(f"The measurement time {rec.measured_at!r} is in the future.")
+        else:
+            try:
+                future = when.astimezone() > datetime.now().astimezone() + (
+                    FUTURE_TOLERANCE
+                )
+            except (ValueError, OverflowError, OSError):
+                # a date outside what the local clock can convert (year 1, 9999)
+                probs.append("The measured date is not a usable date.")
+            else:
+                if future:
+                    probs.append(
+                        f"The measurement time {rec.measured_at!r} is in the future."
+                    )
+    unc = rec.uncertainty_um_per_deg
+    if unc is not None and valid_uncertainty(unc) is None:
+        probs.append(
+            f"The uncertainty {unc!r} um/deg is not usable (a finite number, 0 or "
+            "more)."
+        )
     return prev
 
 

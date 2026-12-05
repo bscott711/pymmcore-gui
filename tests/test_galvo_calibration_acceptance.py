@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import os
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -37,6 +39,9 @@ from pymmcore_gui.galvo_calibration.analysis import (
     ShiftEstimate,
     fit_calibration,
 )
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
 
 DEG_PER_PLANE = 0.005
 
@@ -339,9 +344,9 @@ def test_a_run_that_did_not_complete_or_lacks_parts_blocks(tmp_path: Path) -> No
 # --------------------------------------------------------------------------- #
 
 
-def _good_file(tmp_path: Path, **record: object) -> dict[str, object]:
+def _good_file(tmp_path: Path, **record: object) -> dict[str, Any]:
     """The content of a valid accepted.json, with ``record`` fields overridden."""
-    rec: dict[str, object] = {
+    rec: dict[str, Any] = {
         "slope_um_per_deg": 91.0,
         "uncertainty_um_per_deg": 0.3,
         "measured_at": "2026-12-04T10:00:00+00:00",
@@ -359,7 +364,7 @@ def _good_file(tmp_path: Path, **record: object) -> dict[str, object]:
     }
 
 
-def _write(tmp_path: Path, data: dict[str, object]) -> Path:
+def _write(tmp_path: Path, data: dict[str, Any]) -> Path:
     path = tmp_path / "accepted.json"
     path.write_text(json.dumps(data))
     return path
@@ -389,7 +394,7 @@ def test_read_accepted_of_a_good_file_and_of_what_accept_wrote(tmp_path: Path) -
     [
         # reviewer probe A: typed by hand, a date next year
         (
-            lambda d: d["record"].update(  # type: ignore[attr-defined]
+            lambda d: d["record"].update(
                 slope_um_per_deg=250.0, method="typed by hand", measured_at="next year"
             ),
             ("method", "not a date"),
@@ -398,8 +403,8 @@ def test_read_accepted_of_a_good_file_and_of_what_accept_wrote(tmp_path: Path) -
         (
             lambda d: (
                 d.update(format_version=99),
-                d["record"].update(slope=60, uncertainty=55),  # type: ignore[attr-defined]
-                d["record"].pop("slope_um_per_deg"),  # type: ignore[attr-defined]
+                d["record"].update(slope=60, uncertainty=55),
+                d["record"].pop("slope_um_per_deg"),
             ),
             ("format version 99", "lacks: slope_um_per_deg"),
         ),
@@ -410,40 +415,58 @@ def test_read_accepted_of_a_good_file_and_of_what_accept_wrote(tmp_path: Path) -
         (lambda d: d.pop("record"), ("lacks: record",)),
         (lambda d: d.update(record=[1]), ("holds no record",)),
         (
-            lambda d: d["record"].update(method="other method"),  # type: ignore[attr-defined]
+            lambda d: d["record"].update(method="other method"),
             ("method 'other method'",),
         ),
         (
-            lambda d: d["record"].update(slope_um_per_deg=1000.0),  # type: ignore[attr-defined]
+            lambda d: d["record"].update(slope_um_per_deg=1000.0),
             ("not plausible",),
         ),
         (
-            lambda d: d["record"].update(slope_um_per_deg="ninety"),  # type: ignore[attr-defined]
+            lambda d: d["record"].update(slope_um_per_deg="ninety"),
             ("invalid", "slope_um_per_deg"),
         ),
         (
-            lambda d: d["record"].update(measured_at="2999-01-01T00:00:00+00:00"),  # type: ignore[attr-defined]
+            lambda d: d["record"].update(measured_at="2999-01-01T00:00:00+00:00"),
             ("in the future",),
         ),
         (
-            lambda d: d["record"].update(measured_at="2999-01-01"),  # type: ignore[attr-defined]
+            lambda d: d["record"].update(measured_at="2999-01-01"),
             ("in the future",),
         ),
+        # dates the local clock cannot convert: a problem, never an exception
         (
-            lambda d: d["record"].pop("measured_at"),  # type: ignore[attr-defined]
+            lambda d: d["record"].update(measured_at="0001-01-01"),
+            ("measured date is not a usable date",),
+        ),
+        (
+            lambda d: d["record"].update(measured_at="9999-12-31T23:59:59-12:00"),
+            ("measured date is not a usable date",),
+        ),
+        # the uncertainty is checked with the rule of the store
+        (
+            lambda d: d["record"].update(uncertainty_um_per_deg=-0.5),
+            ("uncertainty -0.5",),
+        ),
+        (
+            lambda d: d["record"].update(uncertainty_um_per_deg=float("nan")),
+            ("uncertainty nan",),
+        ),
+        (
+            lambda d: d["record"].pop("measured_at"),
             ("lacks: measured_at",),
         ),
         (
-            lambda d: d["record"].update(method=None),  # type: ignore[attr-defined]
+            lambda d: d["record"].update(method=None),
             ("lacks: method",),
         ),
     ],
 )
 def test_read_accepted_reports_every_problem_of_a_crafted_file(
-    tmp_path: Path, mutate: object, words: tuple[str, ...]
+    tmp_path: Path, mutate: Callable[[dict[str, Any]], object], words: tuple[str, ...]
 ) -> None:
     data = _good_file(tmp_path)
-    mutate(data)  # type: ignore[operator]
+    mutate(data)
     prev = read_accepted(_write(tmp_path, data))
     text = " ".join(prev.problems)
     assert prev.problems, "a crafted file must have a problem"
@@ -532,6 +555,54 @@ def test_a_second_accept_keeps_the_first_accepted_json(tmp_path: Path) -> None:
     # the archived files still restore
     assert restore_from_file(tmp_path / "accepted.1.json").ok
     assert not list(tmp_path.glob("*.part"))
+
+
+def _slope_of(path: Path) -> float:
+    return float(json.loads(path.read_text())["record"]["slope_um_per_deg"])
+
+
+def test_a_failed_write_keeps_the_existing_accepted_json(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert accept(_fit(0.455), run_dir=tmp_path, sample="a").ok
+    before = (tmp_path / "accepted.json").read_text()
+
+    def broken(_fit: object) -> dict[str, object]:
+        return {"not_json": object()}  # the write fails before anything is moved
+
+    monkeypatch.setattr(acceptance, "_fit_summary", broken)
+    out = accept(_fit(0.46), run_dir=tmp_path, sample="b")
+    assert out.ok and "Could not write" in out.message  # the slope is stored anyway
+    assert (tmp_path / "accepted.json").read_text() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["accepted.json"]
+    assert read_accepted(tmp_path).problems == []  # restore-from-folder still reads
+
+
+def test_a_failed_final_replace_puts_the_old_accepted_json_back(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert accept(_fit(0.455), run_dir=tmp_path, sample="a").ok
+    before = (tmp_path / "accepted.json").read_text()
+    real = os.replace
+
+    def replace(src: Any, dst: Any) -> None:
+        if str(src).endswith("accepted.json.part"):
+            raise PermissionError("locked")
+        real(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+    out = accept(_fit(0.46), run_dir=tmp_path, sample="b")
+    assert out.ok and "Could not write" in out.message
+    monkeypatch.setattr(os, "replace", real)
+    # the old file was archived for the move and is back under its own name
+    assert (tmp_path / "accepted.json").read_text() == before
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["accepted.json"]
+    # and the next accept works as usual
+    assert accept(_fit(0.45), run_dir=tmp_path, sample="c").ok
+    assert _slope_of(tmp_path / "accepted.1.json") == pytest.approx(
+        0.455 / DEG_PER_PLANE
+    )
+    assert _slope_of(tmp_path / "accepted.json") == pytest.approx(0.45 / DEG_PER_PLANE)
 
 
 def test_accepted_json_names_the_run_dir_absolutely(

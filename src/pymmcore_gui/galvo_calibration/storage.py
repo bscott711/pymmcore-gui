@@ -139,6 +139,7 @@ def write_json_atomic(
     attempts: int = REPLACE_ATTEMPTS,
     delay_s: float = REPLACE_DELAY_S,
     sleep: Callable[[float], None] = time.sleep,
+    before_replace: Callable[[], None] | None = None,
 ) -> None:
     """Write ``data`` as JSON to ``path`` through ``<path>.part`` and a rename.
 
@@ -148,7 +149,10 @@ def write_json_atomic(
     The final rename is tried up to ``attempts`` times with ``delay_s`` between
     them when the operating system refuses it (:class:`OSError`, e.g. a locked
     destination on Windows); after the last failure the ``.part`` file is removed
-    and the error is raised.
+    and the error is raised. ``before_replace`` is called once, after the new
+    content is complete in the ``.part`` file and before the first rename (for
+    moving the old file aside only when the new one is ready); if it raises, the
+    ``.part`` file is removed and the error is raised.
     """
     path = Path(path)
     part = path.with_name(path.name + PART_SUFFIX)
@@ -158,6 +162,8 @@ def write_json_atomic(
             f.write(text)
             f.flush()
             os.fsync(f.fileno())
+        if before_replace is not None:
+            before_replace()
         for attempt in range(1, max(1, attempts) + 1):
             try:
                 os.replace(part, path)

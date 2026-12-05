@@ -16,7 +16,7 @@ stage and galvo back itself, gets a bounded wait before the window's own
 from __future__ import annotations
 
 import logging
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from pymmcore_gui._qt.QtAds import DockWidgetArea
 from pymmcore_gui._qt.QtCore import QEvent, QObject
@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from pymmcore_gui._qt.QtWidgets import QWidget
+    from pymmcore_gui.actions.widget_actions import QWidgetType
 
 __all__ = ["ACTION_KEY", "ACTION_TEXT", "CloseGuard", "install", "register_action"]
 
@@ -55,9 +56,13 @@ class CloseGuard(QObject):
         self._stop = stop
         window.installEventFilter(self)
 
-    def eventFilter(self, a0: QObject | None, a1: QEvent | None) -> bool:
+    def eventFilter(self, watched: QObject | None, event: QEvent | None) -> bool:
         """Call ``stop`` on the window's Close event; never consume the event."""
-        if a0 is self._window and a1 is not None and a1.type() == QEvent.Type.Close:
+        if (
+            watched is self._window
+            and event is not None
+            and event.type() == QEvent.Type.Close
+        ):
             try:
                 self._stop()
             except Exception:
@@ -65,11 +70,14 @@ class CloseGuard(QObject):
         return False
 
 
-def _create_widget(parent: QWidget) -> QWidget:
+def _create_widget(parent: QWidgetType) -> QWidget:
     from pymmcore_gui.galvo_calibration.panel import GalvoCalibrationPanel
 
-    panel = GalvoCalibrationPanel(mmcore=getattr(parent, "mmcore", None), parent=parent)
-    CloseGuard(parent, panel.shutdown, parent=panel)
+    # QWidgetType is the PyQt6 widget of the action table; the panel is typed
+    # against the wrapper in pymmcore_gui._qt (the same class at run time)
+    window = cast("QWidget", parent)
+    panel = GalvoCalibrationPanel(mmcore=getattr(window, "mmcore", None), parent=window)
+    CloseGuard(window, panel.shutdown, parent=panel)
     return panel
 
 

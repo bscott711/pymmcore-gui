@@ -347,6 +347,13 @@ def test_a_large_tilt_correction_adds_one_informational_warning() -> None:
     assert f"{fit.stage_tilt_deg:.2f} deg" in notes[0]
     assert f"{100 * corr:.2f} %" in notes[0]
     assert "independent of this correction" in notes[0]
+    # the other row direction is named even though the sign counts as confirmed
+    other = fit.step_um_opposite_row_sign / fit.deg_per_plane
+    assert (
+        f"If this camera were mounted mirrored the result would be {other:.2f} um/deg"
+        in notes[0]
+    )
+    assert f"{other:.2f}" != f"{fit.slope_um_per_deg:.2f}"
     assert accept_blockers(fit) == []  # it never blocks Accept
     # a level stage: no note
     level = _fit(_experiment(tilt=0.0, tilt_azimuth=90.0, phi=0.0))
@@ -768,7 +775,11 @@ def test_json_is_strict_and_reads_back_nan() -> None:
             (a == b) or (math.isnan(a) and math.isnan(b))
             for a, b in zip(back.reduced_chi2, f.reduced_chi2, strict=True)
         )
-    assert math.isnan(from_json_dict(CalibrationFit, json.loads(text)).reduced_chi2[0])
+    assert math.isnan(
+        from_json_dict(
+            CalibrationFit, json.loads(json.dumps(to_json_dict(few)))
+        ).reduced_chi2[0]
+    )
     assert strict_json({"a": float("inf"), "b": [float("nan"), 1.0], "c": (2,)}) == {
         "a": None,
         "b": [None, 1.0],

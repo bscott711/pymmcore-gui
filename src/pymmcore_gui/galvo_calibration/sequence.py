@@ -87,8 +87,8 @@ STAGE_MISS_FRACTION = 0.10
 RESTORE_TOLERANCE_UM = 1.0
 #: Galvo position tolerance of the restore (deg), as in ``galvo_position``.
 GALVO_TOLERANCE_DEG = 0.01
-#: Default longest join of the MDA thread (s): once after a volume timed out and
-#: once more in the restore step that stops a volume.
+#: Default longest join of the MDA thread (s): once after a volume timed out or
+#: was cancelled, and once more in the restore step that stops a volume.
 DEFAULT_JOIN_TIMEOUT_S = 30.0
 #: Allowance (s) for the rest of the restore after those joins (stage and galvo
 #: moves with their waits, laser preset, autoshutter).
@@ -606,6 +606,11 @@ class CalibrationSequence:
                 self._save_run(result, state)
             except Exception as e:
                 logger.warning("Could not write the final run.json: %r", e)
+                result.warnings.append(
+                    f"Could not write the final run.json ({e}): the folder still "
+                    "says the run is not finished, so it cannot be accepted after "
+                    "it is loaded again."
+                )
         logger.info(
             "Galvo calibration %s%s; restored_ok=%s; folder %s",
             result.status,
@@ -751,13 +756,13 @@ class CalibrationSequence:
     def _mda_sequence(self) -> useq.MDASequence:
         plan = self.plan
         return useq.MDASequence(
-            channels=[
+            channels=(
                 useq.Channel(
                     config=plan.laser_config,
                     group=plan.laser_group,
                     exposure=plan.exposure_ms,
-                )
-            ],
+                ),
+            ),
             z_plan=useq.ZRangeAround(
                 range=plan.scan_length_um, step=plan.nominal_step_um
             ),
@@ -884,7 +889,12 @@ class CalibrationSequence:
         return entry, projections
 
     def _wait(self, thread: threading.Thread) -> bool:
-        """Join the MDA thread, passing a cancel on; True if it timed out."""
+        """Join the MDA thread, passing a cancel on; True if it timed out.
+
+        A cancel is passed on once and the thread gets one join (the join
+        timeout) to end; if it is still alive the caller reports it and the
+        restore looks again. The wait never runs on to the volume's own timeout.
+        """
         deadline = time.monotonic() + self._timeout_s()
         while True:
             thread.join(self._poll_s)
@@ -892,6 +902,8 @@ class CalibrationSequence:
                 return False
             if self._cancel.is_set():
                 self._mmc.mda.cancel()
+                thread.join(self._join_timeout_s)
+                return False
             if time.monotonic() > deadline:
                 logger.warning("Calibration volume timed out; cancelling it")
                 self._mmc.mda.cancel()

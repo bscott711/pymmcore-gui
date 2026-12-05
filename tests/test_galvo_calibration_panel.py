@@ -15,6 +15,7 @@ import html
 import importlib.util
 import json
 import math
+import re
 import sys
 import threading
 import time
@@ -516,7 +517,7 @@ def test_settings_file_not_holding_the_value_is_shown(
         persisted=False,
         accepted_file=written,
     )
-    monkeypatch.setattr(panel_module.acceptance, "accept", lambda *a, **k: outcome)
+    monkeypatch.setattr(acceptance, "accept", lambda *a, **k: outcome)
     _answer(panel, yes=True)
     assert panel.accept()
     assert "The settings file does not hold the value" in panel.message.text()
@@ -704,6 +705,10 @@ def test_load_run_folder_shows_the_same_numbers(
     text = viewer.result_label.text()
     for start in ("<b>Slope:", "Step:", "Pixel ruler:", "Fit residual rms:"):
         assert _line(text, start) == _line(live, start)
+    angles = _line(live, "Scan axis to stage X")
+    assert re.search(r"axes angle \d+\.\d\d deg \(90 expected\)", angles)
+    assert "deg apart" not in angles
+    assert _line(text, "Scan axis to stage X") == angles
     assert loaded.sample == "synthetic beads"
     assert loaded.matched_beads == shown.matched_beads
     assert "Re-analysed from the folder" in text
@@ -811,6 +816,30 @@ def test_closing_the_panel_while_running_cancels_and_joins(
     assert rig.restored() == []
 
 
+def test_closing_the_panel_says_why_it_blocks_before_it_waits(
+    qtbot: QtBot,
+    rig: Any,
+    window: QWidget,
+    made: list[GalvoCalibrationPanel],
+    tmp_path: Path,
+) -> None:
+    panel, thread = _start_and_hold(qtbot, rig, window, made, tmp_path)
+    assert panel._job is not None
+    job = panel._job
+    seen: list[str] = []
+    real_stop = job.stop
+
+    def stop(timeout_s: float) -> bool:
+        seen.append(panel.progress_msg.text())  # what the user sees while blocked
+        return real_stop(timeout_s)
+
+    job.stop = stop  # type: ignore[method-assign]
+    panel.close()
+    assert seen == ["Cancelling, restoring the rig..."]
+    assert not thread.is_alive()
+    rig.join_threads()
+
+
 def test_deleting_the_panel_while_running_cancels_and_joins(
     qtbot: QtBot,
     rig: Any,
@@ -838,9 +867,9 @@ def test_closing_the_main_window_while_running_restores_first(
     seen: list[tuple[bool, list[str]]] = []
 
     class _Window(QWidget):
-        def closeEvent(self, a0: Any) -> None:
+        def closeEvent(self, event: Any) -> None:
             seen.append((thread.is_alive(), rig.restored()))
-            super().closeEvent(a0)
+            super().closeEvent(event)
 
     main = _Window()
     qtbot.addWidget(main)
@@ -872,7 +901,7 @@ def test_running_holds_until_the_result_is_taken_over(
         built.append(_InstantSequence(on_progress))
         return built[-1]
 
-    panel._sequence_factory = factory  # type: ignore[assignment]
+    panel._sequence_factory = factory
     assert panel.start()
     job = panel._job
     assert job is not None
@@ -1306,6 +1335,8 @@ def test_the_informational_tilt_warning_reaches_the_panel(
     text = panel.result_html(shown)
     assert "level the sample to make the result independent of this correction" in text
     assert f"{fit.stage_tilt_deg:.2f} deg" in text
+    other = fit.step_um_opposite_row_sign / fit.deg_per_plane
+    assert f"mounted mirrored the result would be {other:.2f} um/deg" in text
     assert shown.blockers == []  # informational only
 
 
@@ -1319,7 +1350,7 @@ def test_the_close_wait_exceeds_the_sequences_worst_case_stop() -> None:
 
     default_join = inspect.signature(CalibrationSequence).parameters["join_timeout_s"]
     assert default_join.default == DEFAULT_JOIN_TIMEOUT_S
-    # a volume that will not stop costs a join after its timeout and one in the
+    # a volume that ignores the cancel costs a join in the wait and one in the
     # restore, then the rest of the restore
     assert WORST_CASE_STOP_S >= 2 * DEFAULT_JOIN_TIMEOUT_S + RESTORE_MARGIN_S
     assert panel_module.CLOSE_WAIT_S > WORST_CASE_STOP_S
