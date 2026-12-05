@@ -1,13 +1,13 @@
 from __future__ import annotations
 
 import sys
-import traceback
-from functools import cache, cached_property
+from functools import cached_property
 from typing import TYPE_CHECKING
 
 from superqt.utils import CodeSyntaxHighlight
 
 from pymmcore_gui import _app
+from pymmcore_gui._exceptions import LoggedException, find_logged
 from pymmcore_gui._qt.QtCore import Qt
 from pymmcore_gui._qt.QtGui import QTextCursor
 from pymmcore_gui._qt.QtWidgets import (
@@ -28,12 +28,7 @@ from pymmcore_gui._qt.QtWidgets import (
 from pymmcore_gui._settings import Settings
 
 if TYPE_CHECKING:
-    from types import TracebackType
-    from typing import TypeAlias
-
     from typing_extensions import Never
-
-    ExcInfo: TypeAlias = tuple[type[BaseException], BaseException, TracebackType | None]
 
 LIGHT_DEFAULT = "default"
 DARK_DEFAULT = "gruvbox-dark"
@@ -49,16 +44,6 @@ THEME_OPTIONS = [
     "one-dark",
     "solarized-dark",
 ]
-
-
-@cache
-def _format_exception(exc_info: ExcInfo) -> str:
-    """Format the exception details."""
-    exc_type, exc_value, exc_traceback = exc_info
-    details = f"{exc_type.__name__}: {exc_value}\n\n"
-    if exc_traceback:
-        details += "".join(traceback.format_tb(exc_traceback))
-    return details
 
 
 class ExceptionLog(QWidget):
@@ -170,7 +155,7 @@ class ExceptionLog(QWidget):
         try:
             self._type_combo.clear()
             self._type_combo.addItem("All")
-            items = {x[0].__name__ for x in self.exception_log}
+            items = {x.type_name for x in tuple(self.exception_log)}
             self._type_combo.addItems(sorted(items))
             if prev_text in items:
                 self._type_combo.setCurrentText(prev_text)
@@ -178,19 +163,21 @@ class ExceptionLog(QWidget):
             self._type_combo.blockSignals(False)
 
     @cached_property
-    def filtered_exceptions(self) -> list[ExcInfo]:
+    def filtered_exceptions(self) -> list[LoggedException]:
         """Filter exceptions based on the selected type."""
         etype = self._type_combo.currentText()
+        # a snapshot: other threads append to the log while this runs
+        snapshot = tuple(self.exception_log)
         exceptions = (
-            self.exception_log
+            snapshot
             if etype == "All"
-            else (exc for exc in self.exception_log if exc[0].__name__ == etype)
+            else (exc for exc in snapshot if exc.type_name == etype)
         )
         out = []
         if text := self._text_search.text():
             splits = text.lower().split()
             for exc in exceptions:
-                formatted = _format_exception(exc).lower()
+                formatted = exc.details.lower()
                 if all(x in formatted for x in splits):
                     out.append(exc)
         else:
@@ -203,8 +190,8 @@ class ExceptionLog(QWidget):
             del self.filtered_exceptions
 
         self._list_wdg.clear()
-        for exc_type, exc_value, _ in self.filtered_exceptions:
-            self._list_wdg.addItem(f"{exc_type.__name__}: {exc_value}")
+        for record in self.filtered_exceptions:
+            self._list_wdg.addItem(record.summary)
         self._list_wdg.setCurrentRow(0)
 
     def _on_current_row_changed(self, index: int) -> None:
@@ -215,7 +202,7 @@ class ExceptionLog(QWidget):
             self._copy_btn.setEnabled(False)
             return
 
-        details = _format_exception(self.filtered_exceptions[index])
+        details = self.filtered_exceptions[index].details
         text_area.setText(details)
         text_area.moveCursor(QTextCursor.MoveOperation.Start)
         self._copy_btn.setEnabled(True)
@@ -236,12 +223,18 @@ class ExceptionLog(QWidget):
 
     def show_exception(self, exc: BaseException) -> None:
         """Show the exception in the log."""
-        try:
-            exc_inf = next(info for info in self.exception_log if info[1] is exc)
-        except StopIteration:
+        self.show_logged(id(exc))
+
+    def show_logged(self, key: int) -> None:
+        """Show the log entry made for the exception with ``id() == key``.
+
+        Lets a caller (a notification's action) keep the id instead of the live
+        exception, whose traceback would then stay in memory.
+        """
+        if (record := find_logged(key)) is None:
             return
 
-        details = _format_exception(exc_inf)
+        details = record.details
         self._traceback_area.setText(details)
         self._traceback_area.moveCursor(QTextCursor.MoveOperation.Start)
         self._copy_btn.setEnabled(True)

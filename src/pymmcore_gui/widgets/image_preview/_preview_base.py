@@ -1,7 +1,7 @@
+import logging
 import os
 import sys
 import time
-import warnings
 from abc import abstractmethod
 from contextlib import suppress
 from typing import TYPE_CHECKING
@@ -13,6 +13,8 @@ from PyQt6.QtWidgets import QWidget
 
 if TYPE_CHECKING:
     from collections.abc import Callable
+
+logger = logging.getLogger(__name__)
 
 _DEFAULT_WAIT = 10
 
@@ -34,6 +36,9 @@ class ImagePreviewBase(QWidget):
         self._timer_id: int | None = None  # timer for streaming
         self.use_with_mda = use_with_mda
         self._is_mda_running: bool = False
+        # fetch-failure messages already logged since streaming last started, so a
+        # failure that repeats on every timer tick is logged once, not per frame
+        self._logged_fetch_failures: set[str] = set()
         self._mmc: CMMCorePlus | None = mmcore
         # Optional callback for multicam streaming dispatch.
         # If set, timerEvent will call this instead of self.append.
@@ -245,9 +250,14 @@ class ImagePreviewBase(QWidget):
                 self._prof_render_s += now - t_fetch
                 self._prof_maybe_log(now)
         except Exception as e:
-            warnings.warn(
-                f"Failed to get image from core: {e}", RuntimeWarning, stacklevel=2
-            )
+            self._log_fetch_failure(f"Failed to get image from core: {e}", exc=e)
+
+    def _log_fetch_failure(self, message: str, *, exc: BaseException) -> None:
+        """Log a preview fetch failure, once per distinct message per streaming run."""
+        if message in self._logged_fetch_failures:
+            return
+        self._logged_fetch_failures.add(message)
+        logger.warning(message, exc_info=exc)
 
     def _prof_maybe_log(self, now: float) -> None:
         """Log capture/display throughput once per ``_PROFILE_LOG_PERIOD_S``."""
@@ -291,6 +301,7 @@ class ImagePreviewBase(QWidget):
             self.append(img)
 
     def _on_streaming_start(self) -> None:
+        self._logged_fetch_failures.clear()
         if (core := self._mmc) is not None:
             wait = int(core.getExposure()) or _DEFAULT_WAIT
             self._timer_id = self.startTimer(wait, Qt.TimerType.PreciseTimer)

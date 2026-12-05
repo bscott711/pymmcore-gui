@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import warnings
+import logging
 from contextlib import suppress
 from datetime import datetime
 from typing import TYPE_CHECKING, cast
@@ -32,6 +32,8 @@ if TYPE_CHECKING:
     from pymmcore_plus import CMMCorePlus
     from pymmcore_plus.metadata import FrameMetaV1, SummaryMetaV1
     from useq import MDASequence
+
+logger = logging.getLogger(__name__)
 
 
 class _LabeledArrayWrapper(ndv.DataWrapper):
@@ -620,10 +622,11 @@ class NDVViewersManager(QObject):
                 try:
                     images[ch] = self._mmc.getImage(ch)
                 except Exception as exc:  # pragma: no cover
-                    warnings.warn(
-                        f"Failed to get image for channel {ch}: {exc}",
-                        RuntimeWarning,
-                        stacklevel=2,
+                    logger.warning(
+                        "Failed to get image for channel %d: %s",
+                        ch,
+                        exc,
+                        exc_info=exc,
                     )
             if images:
                 self._dispatch_snap_to_previews(images)
@@ -636,9 +639,7 @@ class NDVViewersManager(QObject):
                 preview.append(img)
                 self._remember_frame(label, img, "snap")
             except Exception as exc:  # pragma: no cover
-                warnings.warn(
-                    f"Failed to get image: {exc}", RuntimeWarning, stacklevel=2
-                )
+                logger.warning("Failed to get image: %s", exc, exc_info=exc)
 
     # ------------------------------------------------------------------
     # Property change / invalidation

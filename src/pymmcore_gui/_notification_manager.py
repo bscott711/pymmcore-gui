@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from itertools import count
 from typing import TYPE_CHECKING, Literal, TypeAlias
@@ -16,6 +17,8 @@ if TYPE_CHECKING:
     NotificationSeverity: TypeAlias = Literal["info", "warning", "error"]
 
 _id_counter = count()
+# How many notifications the manager remembers; the oldest are dropped first.
+MAX_NOTIFICATIONS = 200
 
 
 @dataclass
@@ -44,7 +47,7 @@ class NotificationManager(QObject):
 
     def __init__(self, parent: QWidget) -> None:
         super().__init__(parent)
-        self._notifications: list[Notification] = []
+        self._notifications: deque[Notification] = deque(maxlen=MAX_NOTIFICATIONS)
         self._notification_widgets: list[NotificationToast] = []
         parent.installEventFilter(self)
 
