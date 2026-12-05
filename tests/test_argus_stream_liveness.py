@@ -17,12 +17,16 @@ from __future__ import annotations
 
 import logging
 import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import pytest
 import useq
-from opym.stream.protocol import MSG_FRAME, MSG_SESSION_END, MSG_SESSION_START
+from opym.stream.protocol import (  # type: ignore[import-untyped]
+    MSG_FRAME,
+    MSG_SESSION_END,
+    MSG_SESSION_START,
+)
 from pymmcore_plus.mda import MDARunner
 from pymmcore_plus.mda._runner import RunState
 
@@ -44,6 +48,10 @@ from test_argus_stream import (
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
+
+    from pymmcore_plus import CMMCorePlus
+
+    from pymmcore_gui._argus_stream import ArgusTunnelManager
 
 _SESSION_LOGGER = "pymmcore_gui._argus_stream._session"
 
@@ -325,8 +333,8 @@ def _runner_session(port: int) -> tuple[ArgusStreamSession, _RunnerCore]:
         )
     )
     session = ArgusStreamSession(
-        core,  # pyright: ignore[reportArgumentType]
-        _NoopTunnel(),  # pyright: ignore[reportArgumentType]
+        cast("CMMCorePlus", core),
+        cast("ArgusTunnelManager", _NoopTunnel()),
         get_settings=lambda: settings,
     )
     return session, core
