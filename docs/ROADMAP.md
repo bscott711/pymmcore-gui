@@ -13,10 +13,9 @@ without a dependency can run in parallel when their files do not overlap.
 `asi_z_stack/engine.py`, `common.py`, `live_offset.py` and `widgets/_galvo_control.py`; the items that waited for it are
 no longer blocked and build on `origin/main`, where the review's line numbers into those files (taken at `81d7789`) have
 moved. Its remaining plugin PR touches only `pyproject.toml` (an entry point) and `src/pymmcore_gui/galvo_calibration/`.
-The unmerged remote branch `feat/epi-mode-toggle` (14 commits on `81d7789`) touches `camera_worker.py`,
-`camera_worker_service.py`, `worker_pool.py`, `_main_window.py`, `_ndv_viewers.py`, `_settings.py`, `widget_actions.py`,
-`core_actions.py`, `_mda_widget.py`, `_galvo_control.py` and `_argus_stream/_session.py`; fixes in those files will
-conflict with it.
+EPI mode (`feat/epi-mode-toggle`, a950c72) is merged into main through `feat/epi-mode-integration`; the rig still runs
+its own worktree until the user switches it. The EPI findings (ids EPI-) and the rig switch steps follow in separate
+changes.
 
 | # | Item | Scope | Class | Depends on | State (2026-12-04) |
 |---|---|---|---|---|---|

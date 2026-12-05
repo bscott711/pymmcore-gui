@@ -139,8 +139,9 @@ module and its `main`.
 - `PYMM_SIGNALS_BACKEND=qt` (`__init__.py`): slots of plain objects run on the thread that connected them, the GUI thread.
 - `fix_preview.py` at the root must not be run (it reverts the #21 live-view fix, RIG-09).
 - Channel 2 is magenta everywhere, never red-green. Datasets under `/mmfs1` and `/mmfs2` are never deleted or rewritten.
-- Unmerged `origin/feat/epi-mode-toggle` touches the camera-worker, main-window, galvo, core-action and stream-session files
-  that fixes also touch.
+- EPI mode (`feat/epi-mode-toggle`, a950c72) is merged into main through `feat/epi-mode-integration` and lives in
+  `src/pymmcore_gui/epi/`. The rig still runs its own worktree until the user switches it. The EPI findings (ids EPI-) and
+  the rig switch steps follow in separate changes.
 - No time or effort estimates in plans or docs.
 
 ## Conventions & Project Principles

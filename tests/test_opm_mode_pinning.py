@@ -21,6 +21,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
+from pymmcore_plus.mda import RunState
 
 from pymmcore_gui._main_window import MicroManagerGUI
 from pymmcore_gui._mmcore_shutdown import shutdown_mmcore
@@ -613,6 +614,8 @@ def test_shutdown_mmcore_closes_all_lasers_between_mda_cancel_and_unload() -> No
     mmc = MagicMock()
     mmc.isSequenceRunning.return_value = False
     mmc.mda.is_running.return_value = False
+    mmc.mda.status.phase = RunState.IDLE  # no MDA: main's shutdown reads the phase
+    mmc._mmcore_gui_last_mda_thread = None
     mmc.mda.cancel.side_effect = lambda: order.append("mda.cancel")
     mmc.unloadAllDevices.side_effect = lambda: order.append("unloadAllDevices")
 
@@ -635,6 +638,8 @@ def test_shutdown_mmcore_still_unloads_when_laser_close_fails() -> None:
     mmc = MagicMock()
     mmc.isSequenceRunning.return_value = False
     mmc.mda.is_running.return_value = False
+    mmc.mda.status.phase = RunState.IDLE  # no MDA: main's shutdown reads the phase
+    mmc._mmcore_gui_last_mda_thread = None
 
     def _boom() -> None:
         raise RuntimeError("serial")
@@ -653,6 +658,9 @@ def test_shutdown_mmcore_shuts_service_down_first() -> None:
     mmc = MagicMock()
     mmc.isSequenceRunning.side_effect = lambda: order.append("isSequenceRunning")
     mmc.mda.is_running.return_value = False
+    mmc.mda.status.phase = RunState.IDLE  # no MDA: main's shutdown reads the phase
+    mmc._mmcore_gui_last_mda_thread = None
+    mmc.mda.cancel.side_effect = lambda: order.append("mda.cancel")
     svc = MagicMock()
     svc.shutdown.side_effect = lambda **_: order.append("service.shutdown")
 
@@ -662,7 +670,7 @@ def test_shutdown_mmcore_shuts_service_down_first() -> None:
     ):
         shutdown_mmcore(mmc, camera_worker_service=svc)
 
-    assert order[:2] == ["service.shutdown", "isSequenceRunning"]
+    assert order[:3] == ["service.shutdown", "isSequenceRunning", "mda.cancel"]
     svc.shutdown.assert_called_once()
 
 

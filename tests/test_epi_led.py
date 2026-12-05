@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
+from pymmcore_plus.mda import RunState
 
 from pymmcore_gui._mmcore_shutdown import shutdown_mmcore
 from pymmcore_gui._settings import EpiLedChannel, SettingsV1, _default_epi_leds
@@ -517,6 +518,8 @@ def _shutdown_core(fake: FakeLedCore) -> MagicMock:
     mmc = MagicMock()
     mmc.isSequenceRunning.return_value = False
     mmc.mda.is_running.return_value = False
+    mmc.mda.status.phase = RunState.IDLE  # no MDA: main's shutdown reads the phase
+    mmc._mmcore_gui_last_mda_thread = None
     mmc.getLoadedDevicesOfType.side_effect = fake.getLoadedDevicesOfType
     mmc.getDeviceLibrary.side_effect = fake.getDeviceLibrary
     mmc.setShutterOpen.side_effect = fake.setShutterOpen
