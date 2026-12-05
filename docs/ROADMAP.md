@@ -20,10 +20,10 @@ conflict with it.
 
 | # | Item | Scope | Class | Depends on | State (2026-12-04) |
 |---|---|---|---|---|---|
-| 1 | Lasers cannot stay on outside a volume | S | safe | none | in progress |
-| 2 | Teardown always finishes | S | safe | Part A PR #69 (merged 2026-12-04) | open |
+| 1 | Lasers cannot stay on outside a volume | S | safe | none | done (PR #71) |
+| 2 | Teardown always finishes | S | safe | Part A PR #69 (merged 2026-12-04) | done (PR #72) |
 | 3 | Shutdown order and worker death reporting | M | safe | none | open |
-| 4 | Stream sender liveness | M | safe | none | in progress |
+| 4 | Stream sender liveness | M | safe | none | in progress (STR-01, STR-07: PR #73) |
 | 5 | Settings cannot be lost or crash startup | S | safe | Part A PR #69 (merged 2026-12-04) | open |
 | 6 | The dataset describes itself | M | safe | Part A PR #69 (merged 2026-12-04) | open |
 | 7 | Save failures are loud and bounded | S | safe | Part A PR #69 (merged 2026-12-04) | open |
@@ -48,6 +48,7 @@ conflict with it.
   volumes (561, gated per volume, loses the rest of the current one).
 - Class: safe. Disabling the Snap button during a run is the user's (GUI-01 under "Needs the user's word").
 - Depends on: none.
+- Done: PR #71 (2026-12-04). Tests: `tests/test_live_snap_lasers.py`, `tests/test_crisp_snap_provider.py`.
 
 ## 2. Teardown always finishes
 
@@ -60,6 +61,9 @@ conflict with it.
   MDA runs. ACQ-11: a setup failure before step 3 makes teardown restore autoshutter to the previous run's value.
 - Class: safe.
 - Depends on: Part A PR #69 (merged 2026-12-04). Files: `asi_z_stack/engine.py`, `tests/test_asi_zstack_engine.py`.
+- Done: PR #72 (2026-12-04). Tests: `tests/test_asi_zstack_engine.py` (teardown tests).
+- Left for the user / the rig: the laser close still comes after the galvo steps (lasers first changes the healthy
+  order), and `ASIStationaryTriggerEngine.teardown_sequence` keeps the old structure.
 
 ## 3. Shutdown order and worker death reporting
 
@@ -97,6 +101,11 @@ conflict with it.
   real receiver, so STR-02 and STR-03 cannot show in tests. STR-11: a renamed opym feature would turn off silently.
 - Class: safe. The mid-run gap rule in opym (STR-02) and changing `reason` (STR-06) are the user's.
 - Depends on: none (the `direct_endpoint` validation in `_settings.py` waited for Part A PR #69, merged 2026-12-04).
+- Done so far: PR #73 (2026-12-04): STR-01 (session start failure takes the failure path; `submit()` refuses once the
+  sender is not alive) and STR-07 (end-of-run fallback). Tests: `tests/test_argus_stream_liveness.py`. Open: STR-02,
+  STR-03, STR-06, STR-08, STR-11.
+- Left for the rig / Argus: the 60 s fallback period against the real teardown time; the deployed receiver's handling
+  of this `client_abort`.
 
 ## 5. Settings cannot be lost or crash startup
 
