@@ -513,7 +513,7 @@ def test_a_reader_that_cannot_open_the_file_leaves_it_alone(
         assert settings_file.exists()
         assert _copies(settings_file) == []
         assert any(
-            "moved aside before the first save" in r.getMessage()
+            "a save by this process moves it aside first" in r.getMessage()
             for r in caplog.records
             if r.levelno == logging.ERROR
         )
@@ -561,6 +561,74 @@ def test_the_first_save_moves_a_file_that_could_not_be_opened_aside(
         assert copy.read_text(encoding="utf-8") == valid
     finally:
         _restore_modes(settings_file.parent)
+
+
+def _locked_reads(path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Every read of *path* is refused, on any platform (the file stays as it is)."""
+    real = Path.read_bytes
+
+    def content() -> str:
+        raise PermissionError(13, "locked")
+
+    def read_bytes(self: Path) -> bytes:
+        if self == path:
+            raise PermissionError(13, "locked")
+        return real(self)
+
+    monkeypatch.setattr(_settings.MMGuiUserPrefsSource, "content", content)
+    monkeypatch.setattr(Path, "read_bytes", read_bytes)
+
+
+def test_the_first_save_moves_a_locked_file_aside_on_any_platform(
+    settings_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The rename and the replace of the save, as they run on Windows too."""
+    valid = json.dumps({"galvo": {"live_offset_deg": -0.31}})
+    settings_file.write_text(valid, encoding="utf-8")
+    with monkeypatch.context() as m:
+        _locked_reads(settings_file, m)
+        with pytest.warns(RuntimeWarning, match="Failed to read settings"):
+            s = SettingsV1()
+    assert sorted(p.name for p in settings_file.parent.iterdir()) == [
+        settings_file.name
+    ]
+    s.flush(timeout=10)
+    (copy,) = _copies(settings_file)
+    assert copy.read_text(encoding="utf-8") == valid
+    assert json.loads(settings_file.read_text(encoding="utf-8")) == json.loads(
+        s._settings_json()
+    )
+
+
+def test_a_file_that_cannot_be_moved_aside_is_not_replaced(
+    settings_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A lock that outlasts the first save: that save fails, the next one moves."""
+    valid = json.dumps({"galvo": {"live_offset_deg": -0.31}})
+    settings_file.write_text(valid, encoding="utf-8")
+    with monkeypatch.context() as m:
+        _locked_reads(settings_file, m)
+        with pytest.warns(RuntimeWarning, match="Failed to read settings"):
+            s = SettingsV1()
+    reported: list[BaseException] = []
+    monkeypatch.setattr(_settings, "_report_save_failure", reported.append)
+
+    def refuse(src: object, dst: object) -> None:
+        raise PermissionError(13, "locked")
+
+    with monkeypatch.context() as m:
+        m.setattr(_settings.os, "rename", refuse)
+        s.flush(timeout=10)
+    assert len(reported) == 1  # the save failed and said so
+    assert settings_file.read_text(encoding="utf-8") == valid
+    assert _copies(settings_file) == []
+
+    s.flush(timeout=10)  # the lock is gone
+    (copy,) = _copies(settings_file)
+    assert copy.read_text(encoding="utf-8") == valid
+    assert json.loads(settings_file.read_text(encoding="utf-8")) == json.loads(
+        s._settings_json()
+    )
 
 
 def test_a_save_does_not_depend_on_resolving_the_path(

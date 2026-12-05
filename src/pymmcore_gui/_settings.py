@@ -138,7 +138,9 @@ class MMGuiUserPrefsSource(PydanticBaseSettingsSource):
             if copy:
                 outcome = f"is kept as {copy}"
             elif SETTINGS_FILE_NAME in _NOT_COPIED:
-                outcome = "is moved aside before the first save"
+                outcome = (
+                    "is left as it is; a save by this process moves it aside first"
+                )
             else:
                 outcome = "could not be copied"
             logger.error(
@@ -355,7 +357,8 @@ def _keep_unreadable_copy(path: Path) -> Path | None:
             data = path.read_bytes()
         except OSError:
             logger.exception(
-                "Could not read %s to copy it; it is moved aside before the first save",
+                "Could not read %s to copy it; it is left as it is, "
+                "a save by this process moves it aside first",
                 path,
             )
             _NOT_COPIED.add(path)
@@ -1156,10 +1159,15 @@ def _write_file_atomic(path: Path, text: str) -> None:
             f.flush()
             os.fsync(f.fileno())
         if given in _NOT_COPIED:
+            try:
+                kept = _move_aside(path)
+            except FileNotFoundError:
+                kept = None  # the file is gone: nothing to keep
+            # Any other OSError ends this save (handled below): the file is still
+            # there and is not replaced; it stays noted, so the next save tries again.
             _NOT_COPIED.discard(given)
-            with contextlib.suppress(OSError):
-                if (kept := _move_aside(path)) is not None:
-                    logger.error("The unreadable settings file is kept as %s", kept)
+            if kept is not None:
+                logger.error("The unreadable settings file is kept as %s", kept)
         if os.name == "posix" and path.exists():
             with contextlib.suppress(OSError):
                 shutil.copymode(path, tmp)
