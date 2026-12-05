@@ -22,7 +22,7 @@ conflict with it.
 |---|---|---|---|---|---|
 | 1 | Lasers cannot stay on outside a volume | S | safe | none | done (PR #71) |
 | 2 | Teardown always finishes | S | safe | Part A PR #69 (merged 2026-12-04) | done (PR #72) |
-| 3 | Shutdown order and worker death reporting | M | safe | none | open |
+| 3 | Shutdown order and worker death reporting | M | safe | none | in progress (ACQ-08, CAM-07: PR #74) |
 | 4 | Stream sender liveness | M | safe | none | in progress (STR-01, STR-07: PR #73) |
 | 5 | Settings cannot be lost or crash startup | S | safe | Part A PR #69 (merged 2026-12-04) | open |
 | 6 | The dataset describes itself | M | safe | Part A PR #69 (merged 2026-12-04) | open |
@@ -81,6 +81,11 @@ conflict with it.
   CAM-10: an exception in the idle `StopCmd` branch ends the worker process.
 - Class: safe.
 - Depends on: none.
+- Done so far: PR #74 (2026-12-04): ACQ-08 (the MDA is cancelled and joined before the camera workers stop; a close with
+  no acquisition is unchanged) and CAM-07 (a dead worker is reported as dead). Tests: `tests/test_mmcore_shutdown.py`,
+  `tests/test_asi_zstack_worker_pool.py`. Open: CAM-04, CAM-09, CAM-10, GUI-06.
+- Left for CI / the rig: the 8 real-core tests of `tests/test_mmcore_shutdown.py` did not run on Argus; a close during a
+  real MDA with saving on can freeze the window up to 35 s (before: 10 s).
 
 ## 4. Stream sender liveness
 
