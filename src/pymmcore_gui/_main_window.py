@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import sys
+import weakref
 from collections import deque
 from collections.abc import Callable
 from contextlib import suppress
@@ -51,7 +52,9 @@ from ._notification_manager import NotificationManager
 from ._settings import USER_DATA_DIR, Settings
 from .actions import CoreAction, QCoreAction, WidgetAction, WidgetActionInfo
 from .actions._action_info import ActionInfo
+from .epi._mode import ModeController, ScopeMode, current_mode
 from .widgets._camera_toolbar import CameraToolBar
+from .widgets._mode_toolbar import ModeToolBar
 from .widgets._toolbars import OCToolBar
 
 if TYPE_CHECKING:
@@ -69,6 +72,7 @@ if TYPE_CHECKING:
     )
     from useq import MDASequence
 
+    from pymmcore_gui.asi_z_stack.camera_worker_service import CameraWorkerService
     from pymmcore_gui.widgets._about_widget import AboutWidget
     from pymmcore_gui.widgets._exception_log import ExceptionLog
     from pymmcore_gui.widgets._mm_console import MMConsole
@@ -103,6 +107,7 @@ class Toolbar(str, Enum):
     OPTICAL_CONFIGS = "Optical Configs"
     WIDGETS = "Widgets"
     SHUTTERS = "Shutters"
+    MODE = "Mode"
 
     def __str__(self) -> str:
         return str(self.value)
@@ -218,6 +223,7 @@ class MicroManagerGUI(QMainWindow):
             WidgetAction.STAGE_CONTROL,
             WidgetAction.CAMERA_ROI,
         ],
+        Toolbar.MODE: ModeToolBar,
     }
     # Menus are a mapping of strings to either a list of ActionKeys or a callable
     # that takes a CMMCorePlus instance and QMainWindow and returns a QMenu.
@@ -240,6 +246,7 @@ class MicroManagerGUI(QMainWindow):
             WidgetAction.SPIM_TIMING,
             WidgetAction.CAMERA_ALIGNMENT,
             WidgetAction.ARGUS_QC,
+            WidgetAction.LED_CONTROL,
         ],
         Menu.HELP: [],
     }
@@ -272,6 +279,13 @@ class MicroManagerGUI(QMainWindow):
 
         self._camera_worker_service = CameraWorkerService(self)
 
+        # OPM / EPI mode: always starts in OPM, is never persisted, and returns
+        # to OPM on every config load (see _on_system_config_loaded). The OPM
+        # engine is reinstalled with the unchanged _register_mda_engine.
+        self.mode_controller = ModeController(
+            self._mmc, register_opm_engine=self._register_mda_engine, parent=self
+        )
+
         self._mmc.events.systemConfigurationLoaded.connect(
             self._on_system_config_loaded
         )
@@ -282,6 +296,8 @@ class MicroManagerGUI(QMainWindow):
         self._viewers_manager = NDVViewersManager(self, self._mmc)
         self._viewers_manager.mdaViewerCreated.connect(self._on_mda_viewer_created)
         self._viewers_manager.previewViewerCreated.connect(self._on_previewer_created)
+        self._wire_epi_camera_service()
+        self._wire_epi_engine()
         self._notification_manager = NotificationManager(self)
         if app := QApplication.instance():
             if hasattr(app, "exceptionRaised"):
@@ -593,6 +609,12 @@ class MicroManagerGUI(QMainWindow):
     # -----------------------------------------------------------
 
     def _on_system_config_loaded(self) -> None:
+        # Menu loads were already reset in _prepare_for_reload; this covers the
+        # Config Wizard and Console, which call loadSystemConfiguration directly.
+        # Must run first: the handler below re-runs OPM-only hardware writers.
+        if current_mode() is ScopeMode.EPI:
+            self.mode_controller.force_opm()
+
         settings = Settings.instance()
         if cfg := self._mmc.systemConfigurationFile():
             settings.last_config = Path(cfg)
@@ -723,6 +745,37 @@ class MicroManagerGUI(QMainWindow):
                 else:
                     tb.addAction(self.get_action(action))
         tb.setObjectName(name)
+
+    def _wire_epi_camera_service(self) -> None:
+        """Hook the EPI (Orca) camera service into the mode controller.
+
+        The service is created and spawned lazily on the first successful EPI
+        entry (the provider), reused afterwards, and never touched by config
+        reloads. Entry is refused while the Orca settings are empty. Only weak
+        references to this window are kept: it owns the controller.
+        """
+        from pymmcore_gui.epi._camera_service import (
+            epi_camera_precondition,
+            epi_service_provider,
+            get_epi_service,
+        )
+
+        window = weakref.ref(self)
+
+        def _on_created(svc: CameraWorkerService) -> None:
+            if (win := window()) is not None:
+                win._viewers_manager.connect_epi_service(svc)
+
+        ctrl = self.mode_controller
+        ctrl.epi_service_provider = epi_service_provider(self, _on_created)
+        ctrl.epi_service_peek = get_epi_service
+        ctrl.extra_preconditions.append(epi_camera_precondition)
+
+    def _wire_epi_engine(self) -> None:
+        """Hook the EPI MDA engine into the mode controller (built on EPI entry)."""
+        from pymmcore_gui.epi._engine import EpiMDAEngine
+
+        self.mode_controller.epi_engine_factory = lambda mmc: EpiMDAEngine(mmc)
 
     def _add_menubar(self, name: str, menu_entry: MenuDictValue) -> None:
         mb = cast("QMenuBar", self.menuBar())

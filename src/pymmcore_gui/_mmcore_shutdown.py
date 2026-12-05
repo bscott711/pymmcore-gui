@@ -131,10 +131,17 @@ def shutdown_mmcore(
        join. The lasers are closed after both steps either way.
     3. Live on the main core; then, only if step 1 did not run, the (no-op)
        MDA cancel, joined for at most ``_MDA_TEARDOWN_TIMEOUT_S`` (the old
-       budget); then lasers, background readers and ``unloadAllDevices``.
+       budget); then the lasers.
        With no MDA running, including a live MDA thread whose runner is
        already idle (it is only flushing saved data), the steps are the same,
        in the same order and with the same bounds, as before step 1 existed.
+    4. Every TGLED channel is closed (a no-op on a configuration without
+       TGLED devices), then the EPI (Orca) camera service is shut down, if
+       EPI mode ever created one. Both come after step 1 on purpose: an EPI
+       MDA reads the Orca's pipes and opens and closes the LEDs from its
+       thread, so neither may be touched until that thread has stopped. The
+       LEDs are closed before the unload, and the EPI service stops before
+       it as well. Then background readers and ``unloadAllDevices``.
     """
     if mda_thread is None:
         mda_thread = getattr(mmc, _LAST_MDA_THREAD_ATTR, None)
@@ -154,6 +161,8 @@ def shutdown_mmcore(
             mmc, mda_thread, min(mda_cancel_timeout, _MDA_TEARDOWN_TIMEOUT_S)
         )
     _close_lasers()
+    _close_leds(mmc)
+    _shutdown_epi_camera_service(camera_service_shutdown_timeout)
     _quiesce_background_reads(worker_quiesce_timeout)
     _run_with_timeout(mmc.unloadAllDevices, unload_timeout, "unloadAllDevices")
 
@@ -165,6 +174,16 @@ def _shutdown_camera_worker_service(
         camera_worker_service.shutdown(timeout=timeout_s)
     except Exception:
         logger.exception("Error shutting down persistent camera worker service")
+
+
+def _shutdown_epi_camera_service(timeout_s: float) -> None:
+    """Shut the EPI (Orca) camera service down, if EPI ever created one."""
+    try:
+        from pymmcore_gui.epi._camera_service import shutdown_epi_service
+
+        shutdown_epi_service(timeout_s)
+    except Exception:
+        logger.exception("Error shutting down the EPI camera worker service")
 
 
 def _stop_live(mmc: CMMCorePlus, timeout_s: float) -> None:
@@ -266,6 +285,17 @@ def _close_lasers() -> None:
         close_all_lasers()
     except Exception:
         logger.exception("Error closing lasers during shutdown")
+
+
+def _close_leds(mmc: CMMCorePlus) -> None:
+    """Close every TGLED channel, in every mode (never blocks the rest of shutdown)."""
+    try:
+        from pymmcore_gui._settings import SettingsV1
+        from pymmcore_gui.epi._led import all_leds_off
+
+        all_leds_off(mmc, SettingsV1.instance().epi.card_address)
+    except Exception:
+        logger.exception("Error closing LEDs during shutdown")
 
 
 def _wait_until(predicate: Callable[[], bool], timeout_s: float) -> None:

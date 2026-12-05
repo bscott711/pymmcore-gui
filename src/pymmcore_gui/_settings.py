@@ -628,6 +628,82 @@ class SnapshotSettingsV1(BaseMMSettings):
     """Destination folder; ``None`` means ask on the next save."""
 
 
+class EpiLedChannel(BaseModel):
+    """One TGLED card channel as the EPI panel and engine see it."""
+
+    channel: int = Field(ge=1, le=4)
+    """Card channel number, the ``<n>`` in ``LED:<axis>:37:<n>``."""
+    name: str
+    """Band name, e.g. ``"488"``; the config preset is ``LED<name>``."""
+    visible: bool = True
+    """Whether the panel shows this channel. Hidden channels are still closed
+    by ``all_leds_off``."""
+    percent: int = Field(default=50, ge=1, le=100)
+    """Remembered intensity in the card's native 1-100 unit (uncalibrated).
+    Written to the card only just before the channel is opened."""
+
+
+def _default_epi_leds() -> list[EpiLedChannel]:
+    # Confirmed mapping: ASI LED command letters X/Y/Z/F = card channel 1..4;
+    # user-confirmed X=488, Y=561, Z=642 (2026-11-18). Channel 4 (405) is not
+    # hooked up, so it is hidden.
+    return [
+        EpiLedChannel(channel=1, name="488"),
+        EpiLedChannel(channel=2, name="561"),
+        EpiLedChannel(channel=3, name="642"),
+        EpiLedChannel(channel=4, name="405", visible=False),
+    ]
+
+
+class EpiCameraSettingsV1(BaseModel):
+    """Identity and geometry of the EPI (Orca) camera, which lives in no cfg.
+
+    Defaults describe the rig's Orca (Hamamatsu C11440-22C, ORCA-Flash4.0 V2,
+    Camera Link, software / internal trigger). Every field stays overridable; EPI
+    entry is refused with "Set the Orca camera in settings" while
+    :meth:`is_configured` is false (e.g. a field was blanked).
+    """
+
+    # Source: Orca Flash4.0 V2 C11440-22C, S/N 100201, user-confirmed 2026-11-18.
+    label: str = "Orca"
+    """Device label the camera worker loads the camera under."""
+    adapter_module: str = "HamamatsuHam"
+    """Micro-Manager device-adapter module (library) the camera is loaded from."""
+    device_name: str = "HamamatsuHam_DCAM"
+    """Device name inside that adapter, passed to ``loadDevice``."""
+    width: int = 2048
+    """Frame width in pixels."""
+    height: int = 2048
+    """Frame height in pixels."""
+    dtype: str = "uint16"
+    """Numpy dtype of a frame, e.g. ``"uint16"``."""
+    pre_init_props: list[tuple[str, str]] = Field(default_factory=list)
+    """``(property, value)`` pairs set after ``loadDevice``, before
+    ``initializeDevice``."""
+
+    def is_configured(self) -> bool:
+        """Whether every field needed to spawn the camera worker is set."""
+        return bool(
+            self.label
+            and self.adapter_module
+            and self.device_name
+            and self.width > 0
+            and self.height > 0
+            and self.dtype
+        )
+
+
+class EpiSettingsV1(BaseMMSettings):
+    """Epifluorescence (EPI) mode settings: the TGLED card's LED channels."""
+
+    card_address: str = "37"
+    """Tiger card address of the TGLED. Only devices at this address are LEDs
+    for EPI; ``LED:X:31`` (an X-axis LED on the XY card) is never touched."""
+    leds: list[EpiLedChannel] = Field(default_factory=_default_epi_leds)
+    camera: EpiCameraSettingsV1 = Field(default_factory=EpiCameraSettingsV1)
+    """The Orca camera identity (defaults to the rig's Orca Flash4.0 V2)."""
+
+
 class SettingsV1(BaseMMSettings):
     """Global settings for the PyMMCore GUI."""
 
@@ -648,6 +724,7 @@ class SettingsV1(BaseMMSettings):
     snapshot: SnapshotSettingsV1 = Field(default_factory=SnapshotSettingsV1)
     spim_timing: SpimTimingSettingsV1 = Field(default_factory=SpimTimingSettingsV1)
     galvo: GalvoSettingsV1 = Field(default_factory=GalvoSettingsV1)
+    epi: EpiSettingsV1 = Field(default_factory=EpiSettingsV1)
 
     send_error_reports: bool | None = None
     """Whether to send error reports to the developers, None means undecided."""
