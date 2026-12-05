@@ -299,22 +299,30 @@ def test_legacy_channels_record_what_the_hardware_got(
 
 
 def test_legacy_programmed_values_are_the_ones_sent(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, cfg_file: Path
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    cfg_file: Path,
+    settings: Settings,
 ) -> None:
     # 10.1 ms is off PLogic's 0.25 ms clock: its cycle count is truncated, the
-    # card gets the exposure as is, the timing model rounds it up.
+    # card gets the exposure as is, the timing model rounds it up. The All Rows
+    # settle is changed so a settle taken from the settings would show.
+    settings.spim_timing.galvo_settle_ms = 2.0
     seq = useq.MDASequence(
-        channels=(useq.Channel(config="488nm", group="Lasers", exposure=10.1),),
+        channels=(
+            useq.Channel(config="488nm", group="Lasers", exposure=10.1),
+            useq.Channel(config="561nm", group="Lasers", exposure=10.1),
+        ),
         z_plan=useq.ZRangeAround(range=2, step=1),
     )
     core, engine, summary = _run_setup(monkeypatch, cfg_file, sequence=seq)
     _store, record = _write_run(tmp_path, summary, seq)
 
     plogic = cast("Any", engine_module).configure_plogic_for_dual_nrt_pulses
-    settings = plogic.call_args.args[0]
+    sent = plogic.call_args.args[0]
     pulses_per_ms = plogic.call_args.args[4]
     assert pulses_per_ms == engine.hw.pulses_per_ms
-    cycles = int(settings.camera_exposure_ms * pulses_per_ms)
+    cycles = int(sent.camera_exposure_ms * pulses_per_ms)
     assert cycles == 40
     programmed = record["timing"]["programmed"]
     assert programmed["plogic_camera_pulse_ms"] == cycles / pulses_per_ms == 10.0
@@ -330,6 +338,52 @@ def test_legacy_programmed_values_are_the_ones_sent(
     # the model's own rounding is the other number, and is not the one sent
     assert record["timing"]["applied_at_setup"]["camera_pulse_ms"] == 10.25
     assert "timing model" in record["timing"]["note"]
+    # the light dose follows the values sent: the truncated PLogic pulse, and the
+    # card's settle plus its duration as the period (not the model's 10.25 / 36.0)
+    sent_period = float(settle_writes[-1]) + float(card_duration)
+    assert sent_period == pytest.approx(35.85)
+    pulsed, held = record["timing"]["channels"]
+    assert pulsed["camera_pulse_ms"] == 10.25  # the model, kept as the model
+    assert pulsed["laser_held_on"] is False
+    assert pulsed["laser_on_ms_per_plane"] == programmed["plogic_laser_pulse_ms"]
+    assert pulsed["laser_on_vs_pulsed"] == 1.0
+    assert held["laser_held_on"] is True
+    assert held["laser_on_ms_per_plane"] == pytest.approx(sent_period)
+    assert held["laser_on_vs_pulsed"] == pytest.approx(
+        sent_period / programmed["plogic_laser_pulse_ms"]
+    )
+    for entry in (pulsed, held):
+        assert "timing.programmed" in entry["exposure_note"]
+        assert "what the hardware got" not in entry["exposure_note"]
+
+
+def test_legacy_dose_ignores_a_readout_override_the_card_never_got(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    cfg_file: Path,
+    settings: Settings,
+) -> None:
+    # A 30 ms readout stretches the timing model's hold and period; Legacy sends
+    # the card the exposure and its fixed settle regardless.
+    settings.spim_timing.readout_ms_override = 30.0
+    core, _engine, summary = _run_setup(monkeypatch, cfg_file)
+    _store, record = _write_run(tmp_path, summary)
+
+    plogic = cast("Any", engine_module).configure_plogic_for_dual_nrt_pulses
+    sent_pulse = plogic.call_args.args[0].camera_exposure_ms
+    (card_duration,) = _card_writes(core, "SPIMLaserDuration(ms)")
+    settle = float(_card_writes(core, "SPIMDelayBeforeLaser(ms)")[-1])
+    sent_period = settle + float(card_duration)
+    assert sent_period == 35.75
+    pulsed, held = record["timing"]["channels"]
+    # the model's period is the other number, and is not the one sent
+    assert held["slice_period_ms"] != sent_period
+    assert pulsed["laser_on_ms_per_plane"] == sent_pulse
+    assert held["laser_on_ms_per_plane"] == sent_period
+    assert held["laser_on_vs_pulsed"] == sent_period / sent_pulse
+    assert record["timing"]["programmed"]["card_laser_duration_ms"] == float(
+        card_duration
+    )
 
 
 def test_all_rows_run_records_the_planned_timing_and_the_light_ratio(
@@ -377,6 +431,45 @@ def test_all_rows_run_records_the_planned_timing_and_the_light_ratio(
     assert timing["applied_at_setup"]["camera_pulse_ms"] == (
         spim._applied_timing.camera_pulse_ms
     )
+
+
+def test_all_lasers_preset_names_the_held_on_and_the_pulsed_lines(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    cfg_file: Path,
+    settings: Settings,
+) -> None:
+    # AllLasers drives every line; only the shutter-gated 561 nm is held on, the
+    # diode lines keep per-frame blanking, so the per-plane number is 561 nm's.
+    _all_rows(settings, readout=6.0)
+    seq = useq.MDASequence(
+        channels=(
+            useq.Channel(config="AllLasers", group="Lasers", exposure=10.0),
+            useq.Channel(config="488nm", group="Lasers", exposure=10.0),
+            useq.Channel(config="561nm", group="Lasers", exposure=10.0),
+        ),
+        z_plan=useq.ZRangeAround(range=2, step=1),
+    )
+    _core, engine, summary = _run_setup(monkeypatch, cfg_file, sequence=seq)
+    _store, record = _write_run(tmp_path, summary, seq)
+    hw = engine.hw
+    assert hw.shutter_gated_wavelengths == ("561nm",)
+    every_line = sorted(hw.laser_bnc_addr)
+    others = [w for w in every_line if w != "561nm"]
+
+    all_lasers, diode, gated = record["timing"]["channels"]
+    assert all_lasers["laser_held_on"] is True
+    assert all_lasers["held_on_wavelengths"] == ["561nm"]
+    assert all_lasers["pulsed_wavelengths"] == others
+    assert "561nm" in all_lasers["laser_on_note"]
+    assert "laser_pulse_ms" in all_lasers["laser_on_note"]
+    assert all_lasers["laser_on_ms_per_plane"] == all_lasers["slice_period_ms"]
+    assert diode["held_on_wavelengths"] == []
+    assert diode["pulsed_wavelengths"] == ["488nm"]
+    assert "laser_on_note" not in diode
+    assert gated["held_on_wavelengths"] == ["561nm"]
+    assert gated["pulsed_wavelengths"] == []
+    assert "laser_on_note" not in gated
 
 
 def test_readout_source_names_where_the_readout_came_from(
@@ -515,13 +608,15 @@ def test_checkout_commit_matches_git_for_this_checkout() -> None:
     root = Path(__file__).resolve().parents[1]
     if not (root / ".git").exists() or shutil.which("git") is None:
         pytest.skip("not a git checkout")
-    head = subprocess.run(
+    result = subprocess.run(
         ["git", "-C", str(root), "rev-parse", "HEAD"],
         capture_output=True,
         text=True,
-        check=True,
-    ).stdout.strip()
-    assert _acquisition_record._checkout_commit(root) == head
+        check=False,
+    )
+    if result.returncode != 0:  # e.g. git refuses the checkout's owner
+        pytest.skip(f"git cannot read this checkout: {result.stderr.strip()}")
+    assert _acquisition_record._checkout_commit(root) == result.stdout.strip()
 
 
 def test_an_editable_install_records_its_source_and_checkout_commit(
@@ -542,13 +637,25 @@ def test_an_editable_install_records_its_source_and_checkout_commit(
     assert entry["checkout_commit"] == SHA_A
     assert "commit" not in entry
     assert "install-time metadata" in entry["version_note"]
+    # item 3: what the commit does not cover
+    assert "Uncommitted edits" in entry["checkout_commit_note"]
+    # an editable install with no readable checkout still carries the note
+    lost = _acquisition_record._package_entry(
+        _FakeDist(
+            "0.3.1",
+            {"url": (tmp_path / "gone").as_uri(), "dir_info": {"editable": True}},
+        )
+    )
+    assert "checkout_commit" not in lost
+    assert "install-time metadata" in lost["version_note"]
 
 
 def test_a_non_editable_install_is_marked_and_a_vcs_install_keeps_its_commit() -> None:
     plain = _acquisition_record._package_entry(_FakeDist("1.2.3", None))
     assert plain["editable"] is False
     assert "checkout_commit" not in plain
-    assert "install-time metadata" in plain["version_note"]
+    # a wheel's version is exact: no note
+    assert "version_note" not in plain
     vcs = _acquisition_record._package_entry(
         _FakeDist(
             "0.1",
@@ -564,6 +671,31 @@ def test_a_non_editable_install_is_marked_and_a_vcs_install_keeps_its_commit() -
     # an unreadable direct_url.json still gives the version
     broken = _acquisition_record._package_entry(_FakeDist("9", {"url": 5}))
     assert broken["version"] == "9"
+
+
+def test_one_odd_package_entry_does_not_drop_the_software_part(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real = importlib.metadata.distribution
+
+    def distribution(name: str) -> Any:
+        if name == "useq-schema":
+            return _FakeDist("0.9", {"vcs_info": "git"})
+        return real(name)
+
+    monkeypatch.setattr(importlib.metadata, "distribution", distribution)
+    _acquisition_record._software.cache_clear()
+    try:
+        software = _acquisition_record._software()
+    finally:
+        _acquisition_record._software.cache_clear()
+    assert software["useq-schema"]["version"] == "0.9"
+    assert "entry_error" in software["useq-schema"]
+    # the other packages and the python version are still there
+    assert software["pymmcore-gui"]["version"] == real("pymmcore-gui").version
+    assert "python" in software
+    # and it is JSON, so the part is kept
+    assert _acquisition_record.json_safe(software)["useq-schema"]["entry_error"]
 
 
 def test_missing_cfg_file_is_recorded_without_a_hash(

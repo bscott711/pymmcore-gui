@@ -27,12 +27,16 @@ Keys of the file (``"schema": 1``; a key is absent when its part was left out):
   ``settings`` (the timing settings used), ``applied_at_setup`` (the timing
   model applied at setup; the values actually sent are in ``programmed``) and
   ``channels``: per sequence channel the timing (every field of ``SliceTiming``,
-  ``slice_period_ms``, ``volume_ms``), whether the laser is held on, and
-  ``laser_on_ms_per_plane`` with ``laser_on_vs_pulsed``. Legacy never refits:
-  every channel entry carries the first channel's exposure, which is what the
-  hardware got, with ``requested_exposure_ms``, ``exposure_differs_from_request``
-  and ``exposure_note`` for what the channel asked for, and ``programmed`` lists
-  the values sent (PLogic pulse, card durations, card settle). All Rows refits
+  ``slice_period_ms``, ``volume_ms``), whether the laser is held on, the
+  ``held_on_wavelengths`` and ``pulsed_wavelengths`` of the channel's preset, and
+  ``laser_on_ms_per_plane`` (for the held-on lines; pulsed lines get
+  ``laser_pulse_ms``) with ``laser_on_vs_pulsed``. Legacy never refits: every
+  channel entry is the timing model for the first channel's exposure, which is
+  the exposure the hardware got, with ``requested_exposure_ms``,
+  ``exposure_differs_from_request`` and ``exposure_note`` for what the channel
+  asked for; ``programmed`` lists the values sent (PLogic pulse, card durations,
+  card settle) and the light dose of a Legacy entry is worked out from them, not
+  from the model's rounded fields. All Rows refits
   per volume and channel and after the cameras arm, so its entries are a
   prediction at setup, not a log of every volume.
 - ``galvo_card_cached``: the cached ``FilterFreq*`` values of the galvo card, if
@@ -40,8 +44,9 @@ Keys of the file (``"schema": 1``; a key is absent when its part was left out):
 - ``software``: versions of pymmcore-gui, opym (with its pinned commit),
   pymmcore-plus, useq-schema and CRISPy, and the Python version. A version is
   install-time metadata: ``editable``, ``source_dir`` and, for an editable
-  install, ``checkout_commit`` (HEAD read from ``.git``) say what code ran;
-  ``version_note`` marks a version string with no commit behind it.
+  install, ``checkout_commit`` (HEAD read from ``.git``) say which checkout the
+  code came from; ``version_note`` marks an editable install's version string
+  that has no commit behind it.
 - ``hardware``: the loaded cfg path, sha256 and mtime (of the file at setup), and
   ``HardwareConstants`` without its unused ``cfg_path`` default.
 - ``settings``: the settings sections as the app holds them.
@@ -155,23 +160,28 @@ def _add(
 # ----------------------------------------------------------------------
 
 
-def _held_on(engine: Any, config: str) -> bool:
-    """Whether a channel on laser preset *config* is held on for the volume.
+def _laser_lines(engine: Any, config: str) -> tuple[list[str], list[str]]:
+    """The (held-on, pulsed) wavelengths a channel on laser preset *config* drives.
 
     The same rule as the engine's ``_shutter_gated_bncs`` (a shutter-gated
-    wavelength is among the lasers the preset drives), worked out from the
-    hardware constants only, so no device or core is read.
+    wavelength among the lasers the preset drives is held on for the volume; the
+    others keep per-frame blanking), worked out from the hardware constants
+    only, so no device or core is read. A preset that drives no known laser gives
+    two empty lists.
     """
     hw = engine.hw
-    if not hw.laser_open_full_stack:
-        return False
     if config == hw.all_lasers_preset:
         active = set(hw.laser_bnc_addr)
     elif config in hw.laser_bnc_addr:
         active = {config}
     else:
-        return False
-    return bool(active & set(hw.shutter_gated_wavelengths))
+        return [], []
+    held = (
+        active & set(hw.shutter_gated_wavelengths)
+        if hw.laser_open_full_stack
+        else set()
+    )
+    return sorted(held), sorted(active - held)
 
 
 def _channel_timing(engine: Any, channel: Any) -> dict[str, Any]:
@@ -192,7 +202,8 @@ def _channel_timing(engine: Any, channel: Any) -> dict[str, Any]:
         )
     else:
         exposure = requested if requested is not None else engine._exposure_ms
-    held_on = _held_on(engine, channel.config)
+    held_lines, pulsed_lines = _laser_lines(engine, channel.config)
+    held_on = bool(held_lines)
     timing = engine._timing_for(exposure, held_on)
     n_slices = engine._num_slices
     entry: dict[str, Any] = {
@@ -202,25 +213,41 @@ def _channel_timing(engine: Any, channel: Any) -> dict[str, Any]:
         "slice_period_ms": timing.slice_period_ms,
         "volume_ms": timing.volume_ms(n_slices),
         "text": timing.describe(n_slices),
+        "held_on_wavelengths": held_lines,
+        "pulsed_wavelengths": pulsed_lines,
     }
+    # Laser light the sample sees per plane: a pulsed laser is on for its pulse;
+    # a held-on laser is on for the whole slice period. Excludes the
+    # ``shutter_open_settle_ms`` opening lead per volume (see ``hardware``).
+    pulse_ms = timing.laser_pulse_ms
+    period_ms = timing.slice_period_ms
     if legacy:
         entry["requested_exposure_ms"] = requested
         entry["exposure_differs_from_request"] = (
             requested is not None and requested != exposure
         )
         entry["exposure_note"] = (
-            "Legacy programs the first channel's exposure for the whole run; the "
-            "timing in this entry is what the hardware got, not the exposure "
-            "this channel asked for."
+            "Legacy programs the first channel's exposure for the whole run. The "
+            "timing fields in this entry are the timing model for that exposure, "
+            "not for the exposure this channel asked for; the values sent are in "
+            "timing.programmed."
         )
-    # Laser light the sample sees per plane: a pulsed laser is on for its pulse;
-    # a held-on laser is on for the whole slice period. Excludes the
-    # ``shutter_open_settle_ms`` opening lead per volume (see ``hardware``).
-    on_ms = timing.slice_period_ms if held_on else timing.laser_pulse_ms
+        # The dose follows the values sent, not the model's rounded fields: the
+        # PLogic pulse is truncated to its clock, the card's period is its
+        # settle plus the exposure (the sum the engine logs at setup).
+        pulse_ms = int(exposure * engine.hw.pulses_per_ms) / engine.hw.pulses_per_ms
+        period_ms = LEGACY_SETTLE_MS + exposure
+    on_ms = period_ms if held_on else pulse_ms
     entry["laser_on_ms_per_plane"] = on_ms
-    entry["laser_on_vs_pulsed"] = (
-        on_ms / timing.laser_pulse_ms if timing.laser_pulse_ms > 0 else None
-    )
+    entry["laser_on_vs_pulsed"] = on_ms / pulse_ms if pulse_ms > 0 else None
+    if held_lines and pulsed_lines:
+        entry["laser_on_note"] = (
+            "laser_on_ms_per_plane is for the held-on lines "
+            f"({', '.join(held_lines)}); the pulsed lines "
+            f"({', '.join(pulsed_lines)}) are on for the laser pulse "
+            "(laser_pulse_ms; in Legacy programmed.plogic_laser_pulse_ms) per "
+            "plane."
+        )
     return entry
 
 
@@ -395,9 +422,11 @@ def _package_entry(dist: Any) -> dict[str, Any]:
                 entry["checkout_commit"] = checkout
                 entry["checkout_commit_note"] = (
                     "HEAD of the source directory when the first record of this "
-                    "process was built; not the version string's commit."
+                    "process was built; not the version string's commit. "
+                    "Uncommitted edits, and a checkout changed after the process "
+                    "started, are not detected."
                 )
-    if not commit:
+    if editable and not commit:
         entry["version_note"] = (
             "The version string is install-time metadata (for an editable "
             "install, stamped when it was last built), not the checked-out code."
@@ -413,7 +442,10 @@ def _software() -> dict[str, Any]:
             dist = importlib.metadata.distribution(name)
         except importlib.metadata.PackageNotFoundError:
             continue
-        versions[name] = _package_entry(dist)
+        try:
+            versions[name] = _package_entry(dist)
+        except Exception as exc:  # one odd package must not drop every version
+            versions[name] = {"version": dist.version, "entry_error": repr(exc)}
     versions["python"] = {"version": sys.version.split()[0]}
     return versions
 
