@@ -393,7 +393,8 @@ class AsyncWriter:
         build_start_text` (text and the file's keys are described there), to
         ``.acquisition.json.part`` and then ``os.replace``. An existing file is
         never overwritten (it holds another run's time anchors, so it always
-        differs). Does nothing without the engine's record in ``meta`` or without
+        differs) and a warning says the store keeps another start's record.
+        Does nothing without the engine's record in ``meta`` or without
         a store directory. Never raises: any failure is one warning and the run
         goes on unchanged.
         """
@@ -408,7 +409,12 @@ class AsyncWriter:
             target = store / ACQUISITION_NAME
             part = store / (ACQUISITION_NAME + ".part")
             if target.exists():
-                logger.debug("%s already in %s; left as is", target.name, store)
+                logger.warning(
+                    "%s already exists in %s; left as is, so this store carries "
+                    "the record of another start",
+                    target.name,
+                    store,
+                )
                 return
             text = build_start_text(meta, seq, store_label=self._name)
             if text is None:

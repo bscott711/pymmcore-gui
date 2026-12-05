@@ -24,21 +24,31 @@ Keys of the file (``"schema": 1``; a key is absent when its part was left out):
 - ``engine``: engine class, device labels, slices per volume, setup exposure.
 - ``timing``: the slice timing as planned at setup. ``mode``, ``readout_ms`` and
   ``readout_source`` (``override``, ``camera_reported`` or ``fallback``),
-  ``settings`` (the timing settings used), ``applied_at_setup`` (the timing the
-  card was programmed with), and ``channels``: per sequence channel the planned
-  timing (every field of ``SliceTiming``, ``slice_period_ms``, ``volume_ms``),
-  whether the laser is held on, and ``laser_on_ms_per_plane`` with
-  ``laser_on_vs_pulsed``. All Rows refits per volume and channel and after the
-  cameras arm, so this is the plan at setup, not a log of every volume.
+  ``settings`` (the timing settings used), ``applied_at_setup`` (the timing
+  model applied at setup; the values actually sent are in ``programmed``) and
+  ``channels``: per sequence channel the timing (every field of ``SliceTiming``,
+  ``slice_period_ms``, ``volume_ms``), whether the laser is held on, and
+  ``laser_on_ms_per_plane`` with ``laser_on_vs_pulsed``. Legacy never refits:
+  every channel entry carries the first channel's exposure, which is what the
+  hardware got, with ``requested_exposure_ms``, ``exposure_differs_from_request``
+  and ``exposure_note`` for what the channel asked for, and ``programmed`` lists
+  the values sent (PLogic pulse, card durations, card settle). All Rows refits
+  per volume and channel and after the cameras arm, so its entries are a
+  prediction at setup, not a log of every volume.
 - ``galvo_card_cached``: the cached ``FilterFreq*`` values of the galvo card, if
   the summary has them (a cached value, not a device read).
 - ``software``: versions of pymmcore-gui, opym (with its pinned commit),
-  pymmcore-plus, useq-schema and CRISPy, and the Python version.
-- ``hardware``: the loaded cfg path and sha256, and ``HardwareConstants``.
+  pymmcore-plus, useq-schema and CRISPy, and the Python version. A version is
+  install-time metadata: ``editable``, ``source_dir`` and, for an editable
+  install, ``checkout_commit`` (HEAD read from ``.git``) say what code ran;
+  ``version_note`` marks a version string with no commit behind it.
+- ``hardware``: the loaded cfg path, sha256 and mtime (of the file at setup), and
+  ``HardwareConstants`` without its unused ``cfg_path`` default.
 - ``settings``: the settings sections as the app holds them.
 - ``pixel_size``: the pixel size in the summary metadata and where it came from.
 - ``started``: wall-clock UTC ISO time, ``time.time()``, ``time.monotonic()`` and
-  ``time.perf_counter()`` taken when this store's ``sequenceStarted`` ran.
+  ``time.perf_counter()`` taken when this store's ``sequenceStarted`` ran
+  (``taken`` says where; it is not the runner's t0).
 - ``sequence``: the original ``useq.MDASequence`` as JSON.
 - ``spectral``: for a spectral crop store, the store's channel and every ready
   channel's name, camera, laser preset and rect.
@@ -62,8 +72,12 @@ from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
+from urllib.request import url2pathname
 
 from pymmcore_plus.metadata.serialize import to_builtins
+
+from pymmcore_gui.asi_z_stack.spim_timing import LEGACY_SETTLE_MS
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -161,8 +175,23 @@ def _held_on(engine: Any, config: str) -> bool:
 
 
 def _channel_timing(engine: Any, channel: Any) -> dict[str, Any]:
-    """The planned slice timing for one sequence channel, with its light time."""
-    exposure = float(channel.exposure) if channel.exposure else engine._exposure_ms
+    """The slice timing one sequence channel runs with, with its light time.
+
+    All Rows refits per volume, so each channel gets its own planned timing (a
+    prediction). Legacy never reprograms the hardware after setup: every channel
+    runs with the first channel's exposure, so every entry is computed from the
+    exposure that was programmed and what the channel asked for is kept as
+    ``requested_exposure_ms``.
+    """
+    legacy = engine._timing_cfg.mode == "legacy"
+    requested = float(channel.exposure) if channel.exposure else None
+    if legacy:
+        applied = getattr(engine, "_applied_timing", None)
+        exposure = (
+            float(applied.exposure_ms) if applied is not None else engine._exposure_ms
+        )
+    else:
+        exposure = requested if requested is not None else engine._exposure_ms
     held_on = _held_on(engine, channel.config)
     timing = engine._timing_for(exposure, held_on)
     n_slices = engine._num_slices
@@ -174,6 +203,16 @@ def _channel_timing(engine: Any, channel: Any) -> dict[str, Any]:
         "volume_ms": timing.volume_ms(n_slices),
         "text": timing.describe(n_slices),
     }
+    if legacy:
+        entry["requested_exposure_ms"] = requested
+        entry["exposure_differs_from_request"] = (
+            requested is not None and requested != exposure
+        )
+        entry["exposure_note"] = (
+            "Legacy programs the first channel's exposure for the whole run; the "
+            "timing in this entry is what the hardware got, not the exposure "
+            "this channel asked for."
+        )
     # Laser light the sample sees per plane: a pulsed laser is on for its pulse;
     # a held-on laser is on for the whole slice period. Excludes the
     # ``shutter_open_settle_ms`` opening lead per volume (see ``hardware``).
@@ -185,13 +224,57 @@ def _channel_timing(engine: Any, channel: Any) -> dict[str, Any]:
     return entry
 
 
+def _legacy_programmed(engine: Any, applied: Any) -> dict[str, Any]:
+    """The values Legacy setup sends to the hardware, worked out without a device.
+
+    PLogic gets ``int(E * pulses_per_ms)`` clock cycles for the camera and the
+    laser pulse (truncated, ``configure_plogic_for_dual_nrt_pulses``); the card
+    gets ``E`` as its laser and camera duration and the proven settle.
+    """
+    hw = engine.hw
+    exposure = (
+        float(applied.exposure_ms) if applied is not None else engine._exposure_ms
+    )
+    plogic_pulse = int(exposure * hw.pulses_per_ms) / hw.pulses_per_ms
+    return {
+        "exposure_ms": exposure,
+        "plogic_camera_pulse_ms": plogic_pulse,
+        "plogic_laser_pulse_ms": plogic_pulse,
+        "card_laser_duration_ms": exposure,
+        "card_camera_duration_ms": exposure,
+        "card_settle_ms": LEGACY_SETTLE_MS,
+        "card_delay_before_side_ms": hw.delay_before_side_ms,
+        "note": (
+            "What Legacy setup sends: PLogic cycles truncated to the clock, the "
+            "card's durations equal to the exposure. Not read back from the "
+            "device."
+        ),
+    }
+
+
 def _timing_part(engine: Any, sequence: useq.MDASequence) -> dict[str, Any] | None:
     cfg = getattr(engine, "_timing_cfg", None)
     if cfg is None:  # an engine without the slice-timing model (stationary)
         return None
     applied = getattr(engine, "_applied_timing", None)
     n_slices = engine._num_slices
-    return {
+    if cfg.mode == "legacy":
+        note = (
+            "Legacy programs PLogic and the card once at setup from the first "
+            "channel's exposure and never refits, so every channel entry shows "
+            "that timing; 'programmed' lists the values sent. The timing fields "
+            "are the timing model, not a readback."
+        )
+    else:
+        note = (
+            "A prediction made at setup from the readout above. All Rows refits "
+            "per volume and channel, and after the cameras arm if they report "
+            "another readout. A channel without an exposure is shown with the "
+            "setup exposure; the engine uses the previous volume's. Whether a "
+            "laser is held on is derived here from the channel's preset; the "
+            "engine reads the current preset of the laser config group."
+        )
+    part: dict[str, Any] = {
         "mode": cfg.mode,
         "readout_ms": engine._readout_ms,
         "readout_source": engine._readout_source,
@@ -203,11 +286,11 @@ def _timing_part(engine: Any, sequence: useq.MDASequence) -> dict[str, Any] | No
         "num_slices": n_slices,
         "shutter_open_settle_ms": engine.hw.shutter_open_settle_ms,
         "channels": [_channel_timing(engine, ch) for ch in sequence.channels],
-        "note": (
-            "Planned at setup from the readout above. All Rows refits per volume "
-            "and channel, and after the cameras arm if they report another readout."
-        ),
+        "note": note,
     }
+    if cfg.mode == "legacy":
+        part["programmed"] = _legacy_programmed(engine, applied)
+    return part
 
 
 def _engine_part(engine: Any) -> dict[str, Any]:
@@ -241,6 +324,87 @@ def _filter_freq_part(engine: Any, summary: Mapping[str, Any]) -> dict[str, Any]
     return None
 
 
+_SHA_RE = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def _read_text(path: Path) -> str:
+    return path.read_text(encoding="utf-8").strip()
+
+
+def _checkout_commit(source: Path) -> str | None:
+    """The commit a git checkout's HEAD points at, read from ``.git`` (no subprocess).
+
+    Handles a plain ``.git`` directory and a worktree (a ``.git`` file with
+    ``gitdir:``), follows a symbolic HEAD to its ref file or ``packed-refs``.
+    Returns None when anything is missing or unreadable.
+    """
+    try:
+        git = source / ".git"
+        gitdir = git
+        if git.is_file():
+            target = _read_text(git)
+            if not target.startswith("gitdir:"):
+                return None
+            gitdir = (source / target.removeprefix("gitdir:").strip()).resolve()
+        common = gitdir
+        if (gitdir / "commondir").is_file():
+            common = (gitdir / _read_text(gitdir / "commondir")).resolve()
+        head = _read_text(gitdir / "HEAD")
+        if not head.startswith("ref:"):
+            return head if _SHA_RE.fullmatch(head) else None
+        ref = head.removeprefix("ref:").strip()
+        for base in (gitdir, common):
+            ref_file = base / ref
+            if ref_file.is_file():
+                sha = _read_text(ref_file)
+                return sha if _SHA_RE.fullmatch(sha) else None
+        packed = common / "packed-refs"
+        if packed.is_file():
+            for line in packed.read_text(encoding="utf-8").splitlines():
+                if line.startswith(("#", "^")):
+                    continue
+                sha, _, name = line.partition(" ")
+                if name.strip() == ref and _SHA_RE.fullmatch(sha):
+                    return sha
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def _package_entry(dist: Any) -> dict[str, Any]:
+    """The ``software`` entry of one installed distribution."""
+    entry: dict[str, Any] = {"version": dist.version}
+    direct: Any = None
+    try:
+        direct = json.loads(dist.read_text("direct_url.json") or "null")
+    except Exception:
+        pass
+    direct = direct if isinstance(direct, dict) else {}
+    commit = (direct.get("vcs_info") or {}).get("commit_id")
+    if commit:
+        entry["commit"] = commit
+    editable = bool((direct.get("dir_info") or {}).get("editable"))
+    entry["editable"] = editable
+    if editable:
+        url = str(direct.get("url") or "")
+        if url.startswith("file://"):
+            source = Path(url2pathname(urlparse(url).path))
+            entry["source_dir"] = str(source)
+            checkout = _checkout_commit(source)
+            if checkout:
+                entry["checkout_commit"] = checkout
+                entry["checkout_commit_note"] = (
+                    "HEAD of the source directory when the first record of this "
+                    "process was built; not the version string's commit."
+                )
+    if not commit:
+        entry["version_note"] = (
+            "The version string is install-time metadata (for an editable "
+            "install, stamped when it was last built), not the checked-out code."
+        )
+    return entry
+
+
 @functools.cache
 def _software() -> dict[str, Any]:
     versions: dict[str, Any] = {}
@@ -249,15 +413,7 @@ def _software() -> dict[str, Any]:
             dist = importlib.metadata.distribution(name)
         except importlib.metadata.PackageNotFoundError:
             continue
-        entry: dict[str, Any] = {"version": dist.version}
-        try:
-            direct = json.loads(dist.read_text("direct_url.json") or "null")
-            commit = ((direct or {}).get("vcs_info") or {}).get("commit_id")
-            if commit:
-                entry["commit"] = commit
-        except Exception:
-            pass
-        versions[name] = entry
+        versions[name] = _package_entry(dist)
     versions["python"] = {"version": sys.version.split()[0]}
     return versions
 
@@ -271,7 +427,12 @@ def _sha256(path: Path) -> str:
 
 
 def _hardware_part(engine: Any, summary: Mapping[str, Any]) -> dict[str, Any]:
-    out: dict[str, Any] = {"constants": dataclasses.asdict(engine.hw)}
+    # ``HardwareConstants.cfg_path`` is a dataclass default only the standalone
+    # ``asi_z_stack`` entry point uses, never the GUI: leave it out so it cannot
+    # be read as the loaded config (that is ``cfg_path`` below).
+    constants = dataclasses.asdict(engine.hw)
+    constants.pop("cfg_path", None)
+    out: dict[str, Any] = {"constants": constants}
     cfg = (summary.get("system_info") or {}).get("system_configuration_file")
     if cfg:
         out["cfg_path"] = str(cfg)
@@ -281,6 +442,17 @@ def _hardware_part(engine: Any, summary: Mapping[str, Any]) -> dict[str, Any]:
         except OSError as exc:
             out["cfg_sha256"] = None
             out["cfg_sha256_error"] = repr(exc)
+        try:
+            mtime = Path(str(cfg)).stat().st_mtime
+            out["cfg_mtime_utc"] = datetime.fromtimestamp(
+                mtime, timezone.utc
+            ).isoformat(timespec="seconds")
+        except OSError:
+            pass
+        out["cfg_note"] = (
+            "cfg_sha256 and cfg_mtime_utc describe the file as it was when this "
+            "record was built at setup, not when Micro-Manager loaded it."
+        )
     return out
 
 
@@ -308,7 +480,8 @@ def _pixel_size_part(summary: Mapping[str, Any]) -> dict[str, Any]:
         "value_um": values[0] if values else None,
         "image_infos_um": values,
         "source": "summary metadata image_infos[0].pixel_size_um "
-        "(the value the Argus handshake sends as xy_pixel_size)",
+        "(the value the Argus handshake sends as xy_pixel_size). Argus ignores "
+        "the handshake value, so 0.0 here is not what its processing used.",
         "pixel_size_configs": [
             c.get("name") for c in (summary.get("pixel_size_configs") or ())
         ],
@@ -399,6 +572,11 @@ def _summary_part(meta: Mapping[str, Any]) -> dict[str, Any]:
 
 def _started_part() -> dict[str, Any]:
     return {
+        "taken": (
+            "in this store's writer at sequenceStarted (relay thread), after the "
+            "store was created; not the runner's t0. A writer started lazily "
+            "from a first frame would stamp that frame's arrival."
+        ),
         "utc": datetime.now(timezone.utc).isoformat(timespec="microseconds"),
         "time_time_s": time.time(),
         "monotonic_s": time.monotonic(),
