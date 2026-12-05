@@ -23,7 +23,7 @@ conflict with it.
 | 1 | Lasers cannot stay on outside a volume | S | safe | none | done (PR #71) |
 | 2 | Teardown always finishes | S | safe | Part A PR #69 (merged 2026-12-04) | done (PR #72) |
 | 3 | Shutdown order and worker death reporting | M | safe | none | open |
-| 4 | Stream sender liveness | M | safe | none | in progress |
+| 4 | Stream sender liveness | M | safe | none | in progress (STR-01, STR-07: PR #73) |
 | 5 | Settings cannot be lost or crash startup | S | safe | Part A PR #69 (merged 2026-12-04) | open |
 | 6 | The dataset describes itself | M | safe | Part A PR #69 (merged 2026-12-04) | open |
 | 7 | Save failures are loud and bounded | S | safe | Part A PR #69 (merged 2026-12-04) | open |
@@ -101,6 +101,11 @@ conflict with it.
   real receiver, so STR-02 and STR-03 cannot show in tests. STR-11: a renamed opym feature would turn off silently.
 - Class: safe. The mid-run gap rule in opym (STR-02) and changing `reason` (STR-06) are the user's.
 - Depends on: none (the `direct_endpoint` validation in `_settings.py` waited for Part A PR #69, merged 2026-12-04).
+- Done so far: PR #73 (2026-12-04): STR-01 (session start failure takes the failure path; `submit()` refuses once the
+  sender is not alive) and STR-07 (end-of-run fallback). Tests: `tests/test_argus_stream_liveness.py`. Open: STR-02,
+  STR-03, STR-06, STR-08, STR-11.
+- Left for the rig / Argus: the 60 s fallback period against the real teardown time; the deployed receiver's handling
+  of this `client_abort`.
 
 ## 5. Settings cannot be lost or crash startup
 
