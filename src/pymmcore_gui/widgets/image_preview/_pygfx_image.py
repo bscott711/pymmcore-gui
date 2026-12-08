@@ -10,6 +10,7 @@ from cmap import Colormap
 from pymmcore_gui._qt.QtCore import QObject, QSize
 from pymmcore_gui._qt.QtWidgets import QVBoxLayout, QWidget
 
+from ._pixel_readout import PixelReadoutLabel, pixel_from_world
 from ._preview_base import ImagePreviewBase
 
 if TYPE_CHECKING:
@@ -50,6 +51,12 @@ class PygfxImagePreview(ImagePreviewBase):
     mouse_wheel_sensitivity: float
         The sensitivity of the mouse wheel for zooming. By default, 0.004.  Higher
         means faster zooming.
+    show_pixel_readout: bool
+        If True (the default), a label below the image shows ``x=<col>  y=<row>
+        value=<v>`` for the pixel under the mouse. It updates on mouse move only
+        and is blank when the pointer is off the image. x, y index the frame as
+        delivered: a camera ROI starts at index 0 (sensor pixel = index + ROI
+        origin) and binning counts binned pixels.
 
     Attributes
     ----------
@@ -70,6 +77,7 @@ class PygfxImagePreview(ImagePreviewBase):
         *,
         use_with_mda: bool = False,
         mouse_wheel_sensitivity: float = 0.004,
+        show_pixel_readout: bool = True,
     ):
         super().__init__(parent, mmcore, use_with_mda=use_with_mda)
 
@@ -122,7 +130,16 @@ class PygfxImagePreview(ImagePreviewBase):
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self._canvas)
+        layout.addWidget(self._canvas, 1)
+
+        self._readout: PixelReadoutLabel | None = None
+        if show_pixel_readout:
+            self._readout = PixelReadoutLabel(self)
+            layout.addWidget(self._readout)
+            # Both handlers only run on pointer events; nothing runs per frame.
+            self._renderer.add_event_handler(self._on_readout_move, "pointer_move")
+            # pygfx does not forward pointer_leave, so listen on the canvas.
+            self._canvas.add_event_handler(self._on_readout_leave, "pointer_leave")
 
         if isinstance(parent, QObject):
             parent.destroyed.connect(self.detach)
@@ -319,6 +336,22 @@ class PygfxImagePreview(ImagePreviewBase):
         view_pos = la.vec_transform((ndc_x, ndc_y, 0.0), cam.projection_matrix_inverse)
         world_pos = la.vec_transform(view_pos, cam.world.matrix)
         return float(world_pos[0]), float(world_pos[1])
+
+    def _on_readout_move(self, event: pygfx.PointerEvent) -> None:
+        """Update the hover readout for the pixel under the pointer."""
+        if self._readout is None:
+            return
+        try:
+            wx, wy = self._screen_to_world_xy(event.x, event.y)
+            col, row = pixel_from_world(wx, wy)
+            self._readout.show_pixel(col, row, self._texture.data)
+        except Exception:  # never raise into the Qt event loop
+            self._readout.clear_pixel()
+
+    def _on_readout_leave(self, event: Any = None) -> None:
+        """Blank the hover readout when the pointer leaves the canvas."""
+        if self._readout is not None:
+            self._readout.clear_pixel()
 
     def begin_roi_draw(
         self, on_done: Callable[[tuple[int, int, int, int]], None]

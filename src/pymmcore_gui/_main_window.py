@@ -61,6 +61,10 @@ from .epi._mode import ModeController, ScopeMode, current_mode
 from .widgets._camera_toolbar import CameraToolBar
 from .widgets._mode_toolbar import ModeToolBar
 from .widgets._toolbars import OCToolBar
+from .widgets.image_preview._pixel_readout import (
+    PixelReadoutLabel,
+    attach_array_viewer_readout,
+)
 
 if TYPE_CHECKING:
     import threading
@@ -1061,6 +1065,11 @@ class MicroManagerGUI(QMainWindow):
         lock_layout.addStretch()
         container_layout.addWidget(lock_row)
         container_layout.addWidget(q_viewer)
+        # x, y (column, row of the displayed frame) and value under the mouse,
+        # below the image; ndv's own "[row, col] value" text stays above it.
+        readout = PixelReadoutLabel(container)
+        container_layout.addWidget(cast("QWidget", readout))
+        attach_array_viewer_readout(ndv_viewer, readout)
 
         # NOTE: don't call q_viewer.setWindowFlags(Qt.WindowType.Dialog) here --
         # changing window flags on an already-parented widget forces Qt to hide
