@@ -501,13 +501,28 @@ def _settings_part() -> dict[str, Any]:
 def _pixel_size_part(summary: Mapping[str, Any]) -> dict[str, Any]:
     """The pixel size the run's consumers see, and where it comes from.
 
-    The Argus session handshake sends ``xy_pixel_size`` from the first entry of
+    OPM: the Argus session handshake sends ``xy_pixel_size`` from the first entry of
     the summary's ``image_infos`` (falling back to the core's pixel size); frames
-    carry the core's ``getPixelSizeUm`` taken at the worker handoff. 0.0 means no
-    pixel-size configuration is active in Micro-Manager.
+    carry the core's ``getPixelSizeUm`` taken at the worker handoff (the cfg's
+    0.136). 0.0 means no pixel-size configuration is active in Micro-Manager. EPI:
+    the Orca's pixel size is the setting ``epi.camera.pixel_size_um`` (the main core
+    holds the OPM value), which is what EPI frames carry.
     """
+    from pymmcore_gui.epi._mode import ScopeMode, current_mode
+    from pymmcore_gui.epi._pixel_size import epi_pixel_size_um
+
     infos = list(summary.get("image_infos") or ())
     values = [i.get("pixel_size_um") for i in infos]
+    configs = [c.get("name") for c in (summary.get("pixel_size_configs") or ())]
+    if current_mode() is ScopeMode.EPI:
+        return {
+            "value_um": epi_pixel_size_um(),
+            "image_infos_um": values,
+            "source": "setting epi.camera.pixel_size_um (the Orca's pixel size; the "
+            "main core's pixel-size preset is the OPM Kinetix value). EPI runs are "
+            "not streamed to Argus.",
+            "pixel_size_configs": configs,
+        }
     return {
         "value_um": values[0] if values else None,
         "image_infos_um": values,
@@ -515,9 +530,7 @@ def _pixel_size_part(summary: Mapping[str, Any]) -> dict[str, Any]:
         "(the value the Argus handshake sends as xy_pixel_size). Argus ignores "
         "the handshake value and processes with a fixed 0.136 um pixel size, so "
         "this value is not what its processing used.",
-        "pixel_size_configs": [
-            c.get("name") for c in (summary.get("pixel_size_configs") or ())
-        ],
+        "pixel_size_configs": configs,
     }
 
 

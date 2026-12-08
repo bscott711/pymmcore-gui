@@ -620,6 +620,25 @@ def test_frame_and_summary_meta_carry_extra_epi(engine: EpiMDAEngine, rig: Rig) 
         assert event.channel.config == PRESET
 
 
+@pytest.mark.parametrize("core_value", [0.136, 0.0, 0.5])
+def test_frames_carry_the_orca_pixel_size_setting_not_the_cores(
+    engine: EpiMDAEngine, rig: Rig, core_value: float
+) -> None:
+    """EPI shares the OPM cfg, so the core says 0.136 (or 0.0): the setting wins."""
+    rig.core.getPixelSizeUm.return_value = core_value
+    _summary, frames = _run(engine, _seq())
+    assert frames
+    assert {meta["pixel_size_um"] for _i, _e, meta in frames} == {0.065}
+
+
+def test_frames_follow_an_edited_orca_pixel_size(
+    engine: EpiMDAEngine, rig: Rig
+) -> None:
+    SettingsV1.instance().epi.camera.pixel_size_um = 0.0647
+    _summary, frames = _run(engine, _seq())
+    assert {meta["pixel_size_um"] for _i, _e, meta in frames} == {0.0647}
+
+
 def test_summary_stage_z_is_none_when_the_stage_is_not_loaded(
     svc: EpiCameraWorkerService, epi_mode: None
 ) -> None:

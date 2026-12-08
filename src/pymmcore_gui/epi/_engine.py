@@ -31,6 +31,7 @@ from pymmcore_gui.epi._camera_service import NOT_CONFIGURED, get_epi_service
 from pymmcore_gui.epi._led import all_leds_off as _all_leds_off
 from pymmcore_gui.epi._led import apply_led, channel_for_preset, resolve_led_channels
 from pymmcore_gui.epi._mode import ScopeMode, current_mode
+from pymmcore_gui.epi._pixel_size import epi_pixel_size_um
 from pymmcore_gui.epi._tiger_guard import (
     CRISP_Z_LABEL,
     EPI_CHANNEL_GROUP,
@@ -305,10 +306,8 @@ class EpiMDAEngine(MDAEngine):
                 "not loaded" if crisp_state is None else repr(crisp_state),
             )
         stage_z = self._read_stage_z()
-        try:
-            self._pixel_size_um = float(mmc.getPixelSizeUm())
-        except Exception:
-            self._pixel_size_um = 0.0
+        # The Orca's pixel size is a setting: the main core holds the OPM cfg's 0.136.
+        self._pixel_size_um = epi_pixel_size_um()
 
         summary = super().setup_sequence(sequence)
         if summary is not None:
