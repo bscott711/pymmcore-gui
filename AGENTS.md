@@ -143,6 +143,8 @@ module and its `main`.
 - EPI mode (`feat/epi-mode-toggle`, a950c72) is merged into main through `feat/epi-mode-integration` and lives in
   `src/pymmcore_gui/epi/`. The rig still runs its own worktree until the user switches it. The EPI findings (ids EPI-) and
   the rig switch steps follow in separate changes.
+- Pixel size is a cfg preset bound to a Tiger pre-init value, and the XY card's lead screw pitch (`31CCA X?` must read
+  `XY:RAo`) lives on the controller; the app writes neither. See [docs/rig-hardware-settings.md](docs/rig-hardware-settings.md).
 - No time or effort estimates in plans or docs.
 
 ## Conventions & Project Principles
