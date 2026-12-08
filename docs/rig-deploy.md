@@ -81,8 +81,10 @@ always), the backfill task and its files, the branch `feat/piezo-camera-only`.
    Overlap", galvo settle 0.25 ms. The last values logged on the rig (2026-11-12) were
    `all_rows (overlap): settle 0.25 + hold 14.25 = 14.5 ms/slice (E 10, readout 4.167 ...)`. Confirm what a run used from its
    log line: `Select-String "$env:LOCALAPPDATA\pymmcore-plus\pymmcore-plus\logs\pymmcore-gui.log" -Pattern "Slice timing:" | Select -Last 1`.
-6. Launch results: `<icon checkout>\update.log` (pull results) and `<icon checkout>\logs\info-<stamp>.log`.
-7. If anything is worse than before the move: roll back first, then report.
+6. Hardware settings: in the GUI console, `31CCA X?` (via `TigerCommHub` `SerialCommand`, then read `SerialResponse`) must show
+   `XY:RAo`, and `core.getPixelSizeUm()` must print 0.065 (see `docs/rig-hardware-settings.md`).
+7. Launch results: `<icon checkout>\update.log` (pull results) and `<icon checkout>\logs\info-<stamp>.log`.
+8. If anything is worse than before the move: roll back first, then report.
 
 ## Rollback
 

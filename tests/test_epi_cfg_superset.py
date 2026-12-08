@@ -196,6 +196,7 @@ _TOKEN_COUNTS: dict[str, set[int]] = {
     "PixelSize_um": {3},
     "PixelSizeAffine": {8},
     "PixelSizeConfig": {3},
+    "ConfigPixelSize": {5},
     "Equipment": {2},
 }
 

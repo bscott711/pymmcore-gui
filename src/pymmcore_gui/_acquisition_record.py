@@ -513,7 +513,8 @@ def _pixel_size_part(summary: Mapping[str, Any]) -> dict[str, Any]:
         "image_infos_um": values,
         "source": "summary metadata image_infos[0].pixel_size_um "
         "(the value the Argus handshake sends as xy_pixel_size). Argus ignores "
-        "the handshake value, so 0.0 here is not what its processing used.",
+        "the handshake value and processes with a fixed 0.136 um pixel size, so "
+        "this value is not what its processing used.",
         "pixel_size_configs": [
             c.get("name") for c in (summary.get("pixel_size_configs") or ())
         ],
