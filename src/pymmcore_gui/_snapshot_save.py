@@ -78,6 +78,8 @@ def collect_scope_state(mmc: CMMCorePlus) -> dict[str, Any]:
     from pymmcore_gui.asi_z_stack.camera_worker_service import CameraWorkerService
     from pymmcore_gui.asi_z_stack.common import HardwareConstants
     from pymmcore_gui.asi_z_stack.slice_calibration import slice_slope_um_per_deg
+    from pymmcore_gui.epi._mode import ScopeMode, current_mode
+    from pymmcore_gui.epi._pixel_size import epi_pixel_size_um
 
     hw = HardwareConstants()
     loaded = set(_try(mmc.getLoadedDevices) or ())
@@ -94,11 +96,18 @@ def collect_scope_state(mmc: CMMCorePlus) -> dict[str, Any]:
     crisp_label = SettingsV1.instance().focus.crisp_label
     xy = _try(mmc.getXYPosition) if _try(mmc.getXYStageDevice) else None
 
+    # OPM reads the core (the cfg's 0.136); the main core cannot hold the Orca's.
+    pixel_size = (
+        epi_pixel_size_um()
+        if current_mode() is ScopeMode.EPI
+        else _try(mmc.getPixelSizeUm)
+    )
+
     return {
         "exposure_ms": exposure,
         "channel_group": channel_group,
         "channel_preset": _try(mmc.getCurrentConfig, channel_group),
-        "pixel_size_um": _try(mmc.getPixelSizeUm),
+        "pixel_size_um": pixel_size,
         "focus_device": focus_device or None,
         "focus_um": _try(mmc.getPosition, focus_device) if focus_device else None,
         "xy_um": list(xy) if xy is not None else None,

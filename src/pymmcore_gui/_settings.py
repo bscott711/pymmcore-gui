@@ -904,6 +904,11 @@ class EpiCameraSettingsV1(BaseModel):
     pre_init_props: list[tuple[str, str]] = Field(default_factory=list)
     """``(property, value)`` pairs set after ``loadDevice``, before
     ``initializeDevice``."""
+    pixel_size_um: float = Field(default=0.065, gt=0)
+    """Sample-plane pixel size of the Orca in um (6.5 um pixels at 100x; measured
+    64.72 nm/px on 2026-12-07). The main core cannot hold it (EPI shares the OPM cfg,
+    whose pixel-size preset is the Kinetix 0.136), so EPI frames, snapshots and the
+    acquisition record read it from here. Not part of :meth:`is_configured`."""
 
     def is_configured(self) -> bool:
         """Whether every field needed to spawn the camera worker is set."""

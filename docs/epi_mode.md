@@ -41,7 +41,7 @@ app's user data folder. The section is pre-filled with the rig's Orca (see
 [Confirmed hardware](#confirmed-hardware)), so there is nothing to enter. Edit
 the JSON, with the app closed, only to override a value. There is no settings
 dialog for it yet. EPI entry is refused ("Set the Orca camera in settings") if
-any of the first six fields is emptied:
+any of the first six fields is emptied (`pixel_size_um` is not one of them):
 
 | Field            | Meaning                                                                         | Default             |
 | ---------------- | ------------------------------------------------------------------------------- | ------------------- |
@@ -52,6 +52,7 @@ any of the first six fields is emptied:
 | `height`         | Frame height in pixels                                                          | `2048`              |
 | `dtype`          | Numpy dtype of a frame                                                          | `uint16`            |
 | `pre_init_props` | Optional list of `[property, value]` pairs set before the camera is initialised | none                |
+| `pixel_size_um`  | Orca pixel size in um, above 0 (the cfg's 0.136 is the OPM value)               | `0.065`             |
 
 ### LED channel names
 
