@@ -41,6 +41,10 @@ from pymmcore_gui.asi_z_stack.galvo_position import (
 )
 from pymmcore_gui.galvo_calibration import storage
 from pymmcore_gui.galvo_calibration.analysis import (
+    CALIBRATION_MODES,
+    FULL_MODE,
+    SINGLE_MOVE_MIN_PLANES,
+    SINGLE_MOVE_MODE,
     CalibrationError,
     CalibrationFit,
     ProjectionAccumulator,
@@ -125,13 +129,17 @@ def _iso(when: datetime) -> str:
 class CalibrationPlan:
     """What to measure.
 
-    ``num_slices`` planes per volume at the nominal step ``nominal_step_um``;
-    a reference volume and, for every distance in ``move_distances_um``, volumes
-    after moves of ``+d`` and ``-d`` along stage X and stage Y, then a return
-    to the start (see :meth:`stage_offsets`). ``camera`` None chooses the camera
-    automatically (the one whose reference volume holds the most beads among
-    those that fit). ``max_move_um`` caps every move (and is itself capped by
-    :data:`HARD_MOVE_LIMIT_UM`).
+    ``num_slices`` planes per volume at the nominal step ``nominal_step_um``.
+    ``mode`` ``"full"`` (the default): a reference volume and, for every distance
+    in ``move_distances_um``, volumes after moves of ``+d`` and ``-d`` along stage
+    X and stage Y, then a return to the start (see :meth:`stage_offsets`).
+    ``mode`` ``"single_move"`` (the fallback): a reference volume, ONE volume
+    after a move of ``+d`` along ``move_axis`` (``"x"``, the scan axis of this
+    rig, or ``"y"``) and a return to the start; ``move_distances_um`` then holds
+    exactly one distance and the result is the labelled single-move fit.
+    ``camera`` None chooses the camera automatically (the one whose reference
+    volume holds the most beads among those that fit). ``max_move_um`` caps every
+    move (and is itself capped by :data:`HARD_MOVE_LIMIT_UM`).
     """
 
     laser_config: str
@@ -145,6 +153,8 @@ class CalibrationPlan:
     sample: str = ""
     camera: str | None = None
     max_move_um: float = 50.0
+    mode: str = FULL_MODE
+    move_axis: str = "x"
 
     @property
     def scan_length_um(self) -> float:
@@ -180,6 +190,21 @@ class CalibrationPlan:
                 f"The move limit must be above 0 and at most {HARD_MOVE_LIMIT_UM:g} um "
                 f"(got {self.max_move_um})."
             )
+        if self.mode not in CALIBRATION_MODES:
+            problems.append(
+                f"The calibration mode must be one of {', '.join(CALIBRATION_MODES)} "
+                f"(got {self.mode!r})."
+            )
+        if self.mode == SINGLE_MOVE_MODE:
+            if self.move_axis not in ("x", "y"):
+                problems.append(
+                    f"The move axis must be 'x' or 'y' (got {self.move_axis!r})."
+                )
+            if len(self.move_distances_um) != 1:
+                problems.append(
+                    "The single-move mode needs exactly one stage move distance "
+                    f"(the plan has {len(self.move_distances_um)})."
+                )
         if not self.move_distances_um:
             problems.append("No stage move distance is set.")
         for d in self.move_distances_um:
@@ -201,8 +226,38 @@ class CalibrationPlan:
             )
         return problems
 
+    def notes(self) -> list[str]:
+        """Advice that does not forbid the plan, as plain sentences (empty if none).
+
+        Only the single-move mode has any: a move that shifts the beads by fewer
+        than :data:`~.analysis.SINGLE_MOVE_MIN_PLANES` planes at the nominal step
+        (bead localisation, about 0.1 plane, then costs that fraction of the step).
+        """
+        notes: list[str] = []
+        if (
+            self.mode == SINGLE_MOVE_MODE
+            and len(self.move_distances_um) == 1
+            and _positive(self.move_distances_um[0])
+            and _positive(self.nominal_step_um)
+        ):
+            d = float(self.move_distances_um[0])
+            planes = d / self.nominal_step_um
+            if planes < SINGLE_MOVE_MIN_PLANES:
+                min_um = 2 * SINGLE_MOVE_MIN_PLANES * self.nominal_step_um
+                notes.append(
+                    f"The move of {d:g} um shifts the beads by only about "
+                    f"{planes:.0f} planes at the nominal {self.nominal_step_um:g} um "
+                    f"step; bead localisation then adds roughly {10 / planes:.0f} % "
+                    f"error. {min_um:g} um or more is better."
+                )
+        return notes
+
     def stage_offsets(self) -> list[tuple[float, float]]:
         """Stage offsets from the start, in order: reference, the moves, return."""
+        if self.mode == SINGLE_MOVE_MODE:
+            d = float(self.move_distances_um[0])
+            move = (0.0, d) if self.move_axis == "y" else (d, 0.0)
+            return [(0.0, 0.0), move, (0.0, 0.0)]
         offsets = [(0.0, 0.0)]
         for d in self.move_distances_um:
             d = float(d)
@@ -224,6 +279,8 @@ class CalibrationPlan:
             "sample": self.sample,
             "camera": self.camera,
             "max_move_um": self.max_move_um,
+            "mode": self.mode,
+            "move_axis": self.move_axis,
         }
 
 
@@ -923,6 +980,7 @@ class CalibrationSequence:
             nominal_step_um=plan.nominal_step_um,
             camera=plan.camera,
             galvo_record=result.galvo_record,
+            mode=plan.mode,
         )
         result.per_camera = outcome.per_camera
         result.camera = outcome.camera
