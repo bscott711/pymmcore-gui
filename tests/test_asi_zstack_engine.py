@@ -1801,15 +1801,27 @@ def test_park_default_is_off() -> None:
     assert SpimTimingSettingsV1().park_at_start is False
 
 
-def test_park_parks_after_each_volume_and_runs_from_armed() -> None:
+def test_park_parks_after_each_volume_and_starts_via_idle() -> None:
     _core, engine, pool, writes = _park_engine(park=True)
 
     engine._park_galvo_at_start()  # what setup_sequence does at its end
     assert writes == ["Armed"]
     _run_volumes(engine, pool, 2)
 
-    # parked after setup, Running starts each volume, parked again after it
-    assert writes == ["Armed", "Running", "Armed", "Running", "Armed"]
+    # parked after setup; each volume goes Armed -> Idle -> Running, then parks
+    assert writes == ["Armed", "Idle", "Running", "Armed", "Idle", "Running", "Armed"]
+
+
+def test_park_running_is_always_preceded_by_idle_never_armed() -> None:
+    """Regression: Running written straight from Armed gave 0 camera triggers."""
+    _core, engine, pool, writes = _park_engine(park=True)
+
+    engine._park_galvo_at_start()
+    _run_volumes(engine, pool, 4)
+
+    running = [i for i, w in enumerate(writes) if w == "Running"]
+    assert len(running) == 4
+    assert all(writes[i - 1] == "Idle" for i in running)
 
 
 def test_park_runs_at_end_of_setup_and_idle_at_teardown(
@@ -1902,7 +1914,7 @@ def test_park_running_rejected_from_armed_goes_via_idle(
     with caplog.at_level(logging.WARNING):
         _run_volumes(engine, pool, 2)
 
-    assert writes == ["Armed", "Idle", "Running", "Running"]
+    assert writes == ["Armed", "Idle", "Idle", "Running", "Running"]
     assert engine._park_disabled  # not parked again after the failure
     assert sum(r.levelno == logging.WARNING for r in caplog.records) == 1
 

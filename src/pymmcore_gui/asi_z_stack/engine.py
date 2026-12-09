@@ -1479,7 +1479,9 @@ class ASISPIMEngine(_ASITriggerEngineBase):
 
         Off unless ``park_at_start`` is set. Never raises: if the card lacks
         ``Armed``, rejects the write, or does not read it back, one warning is
-        logged and parking is off for the rest of the run.
+        logged and parking is off for the rest of the run. The volume start
+        then goes through ``Idle`` (see ``_start_volume``): a card in ``Armed``
+        that is written ``Running`` directly emits no camera triggers.
         """
         if not self._park_active():
             return
@@ -1502,13 +1504,21 @@ class ASISPIMEngine(_ASITriggerEngineBase):
         logger.info(f"{galvo} parked at the sweep start (SPIMState=Armed).")
 
     def _start_volume(self) -> None:
+        """Start the volume; when parked, go ``Armed -> Idle -> Running``.
+
+        On the rig (2026-12-09 bench) the card accepted ``Running`` straight from
+        ``Armed`` and read it back, but sent no camera triggers (0 frames).
+        Writing ``Idle`` first fixed it. If the start still raises, one warning is
+        logged and parking is off for the rest of the run.
+        """
         if not self._park_active():
             super()._start_volume()
             return
         try:
+            self.mmcore.setProperty(self._master_axis_label, "SPIMState", "Idle")
             super()._start_volume()
         except Exception as err:
-            # The card may not start a volume from Armed: go through Idle.
+            # Safety net: start once more from Idle, with parking off.
             self._park_disabled = True
             logger.warning(
                 f"Starting a volume from the parked (Armed) galvo failed ({err}); "

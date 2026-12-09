@@ -17,6 +17,16 @@ upstream.
 
 ## [Unreleased]
 
+### Fixed
+
+- **MDAs with "Park at sweep start" on got no camera triggers.** The volume
+  start wrote `SPIMState=Running` while the galvo card was in `Armed`; the card
+  accepted and read it back but sent no triggers, so every MDA ended with 0
+  frames ("no frame from any camera worker"). The volume start now goes
+  `Armed` -> `Idle` -> `Running`. Bench-verified on the rig with 251/251 frames
+  per camera. Not yet checked: whether the galvo jumps to centre during the
+  brief `Idle`.
+
 ## [0.3.0] - 2026-11-07
 
 ### Changed
