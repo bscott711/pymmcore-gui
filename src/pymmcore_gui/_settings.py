@@ -5,6 +5,7 @@ import logging
 import math
 import numbers
 import os
+import re
 import shutil
 import threading
 import time
@@ -1136,6 +1137,94 @@ def _report_save_failure(exc: BaseException) -> None:
         report_background_exception(exc, context="settings save")
 
 
+_BACKUP_MIN_INTERVAL_S = 600
+_BACKUP_KEEP = 50
+_BACKUP_DIR_NAME = "settings_backups"
+_BACKUP_STAMP_FORMAT = "%Y%m%d-%H%M%S"
+_BACKUP_NAME = re.compile(r"(\d{8}-\d{6})(?:-(\d+))?")
+
+
+def _backup_clock() -> datetime:
+    """The UTC time that names and ages settings backups (a seam for tests)."""
+    return datetime.now(timezone.utc)
+
+
+def _list_backups(folder: Path, stem: str) -> list[tuple[datetime, Path]]:
+    """The backups ``<stem>.<stamp>[-<n>].json`` in *folder*, oldest first."""
+    keyed = []
+    for p in folder.glob(f"{stem}.*.json"):
+        m = _BACKUP_NAME.fullmatch(p.name[len(stem) + 1 : -len(".json")])
+        if m is None or not p.is_file():
+            continue  # not one of ours: never counted, never pruned
+        try:
+            when = datetime.strptime(m[1], _BACKUP_STAMP_FORMAT).replace(
+                tzinfo=timezone.utc
+            )
+        except ValueError:
+            continue
+        keyed.append(((m[1], int(m[2] or 0)), when, p))
+    keyed.sort(key=lambda k: k[0])  # by name sorts by time, a "-n" suffix after
+    return [(when, p) for _, when, p in keyed]
+
+
+def _backup_before_write(path: Path, new_text: str) -> None:
+    """Keep a copy of the settings file *path* before *new_text* replaces it.
+
+    Copies the file's current bytes to ``settings_backups/<stem>.<UTC stamp>.json``
+    beside it, if it holds a JSON object that differs from the newest backup and
+    either that backup is at least ``_BACKUP_MIN_INTERVAL_S`` old (or there is
+    none) or *new_text* lacks a top-level key the file has (a section dropped, as
+    when the settings reset to defaults). Keeps the newest ``_BACKUP_KEEP``.
+    Best effort: never raises, so it can never stop the write.
+    """
+    try:
+        try:
+            old_bytes = path.read_bytes()
+        except OSError:
+            return  # no file yet, or unreadable: nothing to keep
+        try:
+            old = json.loads(old_bytes)
+        except ValueError:
+            return  # not JSON: the corrupt-file handling covers it
+        if not isinstance(old, dict):
+            return
+        folder = path.parent / _BACKUP_DIR_NAME
+        stem = path.stem
+        now = _backup_clock()
+        existing = _list_backups(folder, stem) if folder.is_dir() else []
+        if existing:
+            newest_time, newest = existing[-1]
+            if newest.read_bytes() == old_bytes:
+                return
+            if (now - newest_time).total_seconds() < _BACKUP_MIN_INTERVAL_S:
+                try:
+                    new = json.loads(new_text)
+                except ValueError:
+                    return
+                if not isinstance(new, dict) or not (old.keys() - new.keys()):
+                    return
+        folder.mkdir(parents=True, exist_ok=True)
+        base = f"{stem}.{now.strftime(_BACKUP_STAMP_FORMAT)}"
+        target = folder / f"{base}.json"
+        n = 0
+        while True:
+            try:
+                with target.open("xb") as f:  # never overwrite a backup
+                    f.write(old_bytes)
+                break
+            except FileExistsError:
+                n += 1
+                target = folder / f"{base}-{n}.json"
+        logger.info("Settings backed up to %s", target)
+        with contextlib.suppress(Exception):
+            for _, stale in _list_backups(folder, stem)[:-_BACKUP_KEEP]:
+                with contextlib.suppress(OSError):
+                    stale.unlink()
+    except Exception:
+        with contextlib.suppress(Exception):
+            logger.warning("Could not back up %s before writing", path, exc_info=True)
+
+
 def _write_file_atomic(path: Path, text: str) -> None:
     """Replace the file at *path* with *text*; never raises.
 
@@ -1274,6 +1363,7 @@ class _SettingsWriter:
                 with self._cond:
                     if self._written.get(path, 0) >= seq:
                         return  # a newer text is already on disk
+                _backup_before_write(path, text)
                 _write_file_atomic(path, text)
             finally:
                 with self._cond:

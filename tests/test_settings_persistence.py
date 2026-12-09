@@ -230,9 +230,9 @@ def test_a_write_that_fails_halfway_leaves_the_previous_file(
         _state(200, 2).flush(timeout=10)  # must not raise
     assert settings_file.read_bytes() == previous
     assert json.loads(previous)  # and it is still valid
-    assert sorted(p.name for p in settings_file.parent.iterdir()) == [
-        settings_file.name
-    ]  # no temporary file left behind
+    assert sorted(
+        p.name for p in settings_file.parent.iterdir() if p.name != "settings_backups"
+    ) == [settings_file.name]  # no temporary file left behind
     errors = [
         r for r in caplog.records if r.levelno == logging.ERROR and r.name == LOGGER
     ]
@@ -494,7 +494,8 @@ def _unopenable(path: Path, text: str) -> None:
 
 def _restore_modes(folder: Path) -> None:
     for p in folder.iterdir():
-        p.chmod(0o600)
+        if p.is_file():  # not the settings_backups folder: it needs its dir bits
+            p.chmod(0o600)
 
 
 def test_a_reader_that_cannot_open_the_file_leaves_it_alone(
@@ -647,9 +648,9 @@ def test_a_save_does_not_depend_on_resolving_the_path(
     state.flush(timeout=10)
     assert reported == []
     assert settings_file.read_text(encoding="utf-8") == state._settings_json()
-    assert sorted(p.name for p in settings_file.parent.iterdir()) == [
-        settings_file.name
-    ]
+    assert sorted(
+        p.name for p in settings_file.parent.iterdir() if p.name != "settings_backups"
+    ) == [settings_file.name]
 
 
 def test_a_save_keeps_the_mode_of_the_file(settings_file: Path) -> None:
@@ -707,7 +708,9 @@ atexit.register(s.flush)
     assert json.loads(path.read_text(encoding="utf-8")) == {
         "galvo": {"live_offset_deg": -0.31}
     }
-    assert sorted(p.name for p in tmp_path.iterdir()) == [path.name]
+    assert sorted(
+        p.name for p in tmp_path.iterdir() if p.name != "settings_backups"
+    ) == [path.name]
 
 
 def test_a_settings_warning_is_logged_even_when_warnings_are_errors(
