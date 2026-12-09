@@ -246,11 +246,12 @@ def test_rated_lasers_are_shown_in_mw(mmcore: CMMCorePlus, qtbot: QtBot) -> None
     core = FakeLaserBoxxCore(mmcore)
     w = _widget(core, qtbot)
     r488, r561 = w._rows["Oxxius 488"], w._rows["Oxxius 561"]
-    assert r488.info.unit == r561.info.unit == "mW"
-    assert (r488.spin.minimum(), r488.spin.maximum()) == (0.0, 240.0)
-    assert (r561.spin.minimum(), r561.spin.maximum()) == (65.0, 240.0)
-    assert r488.spin.value() == 120.0  # 50 % of 240 mW
+    assert r488.info.unit == "mW"
+    # 110 % (the adapter's limit) of the 200 mW nominal rating
+    assert (r488.spin.minimum(), r488.spin.maximum()) == (0.0, pytest.approx(220.0))
+    assert r488.spin.value() == 100.0  # 50 % of 200 mW
     assert r488.readback.text() == "now 12.0 mW"
+    assert r561.info.unit == "%"  # LCX percent mapping unverified: stays percent
     assert core.sets == []
 
 
@@ -259,10 +260,10 @@ def test_mw_edit_is_written_as_percent_of_rating(
 ) -> None:
     core = FakeLaserBoxxCore(mmcore)
     w = _widget(core, qtbot)
-    w._rows["Oxxius 488"].spin.setValue(60.0)  # 60 of 240 mW = 25 %
+    w._rows["Oxxius 488"].spin.setValue(50.0)  # 50 of 200 mW = 25 %
     assert core.sets == [("Oxxius 488", "Power set point (%)", pytest.approx(25.0))]
-    w._rows["Oxxius 561"].slider.setValue(1000)  # slider top = 240 mW = 100 %
-    assert core.sets[-1] == ("Oxxius 561", "Power set point (%)", pytest.approx(100.0))
+    w._rows["Oxxius 488"].slider.setValue(1000)  # slider top = 110 %
+    assert core.sets[-1] == ("Oxxius 488", "Power set point (%)", pytest.approx(110.0))
 
 
 def test_unknown_model_falls_back_to_percent(mmcore: CMMCorePlus, qtbot: QtBot) -> None:
@@ -270,4 +271,3 @@ def test_unknown_model_falls_back_to_percent(mmcore: CMMCorePlus, qtbot: QtBot) 
     core.props["Oxxius 488"]["Model"] = "LBX-999"
     infos = {i.label: i for i in find_laser_devices(core)}  # type: ignore[arg-type]
     assert infos["Oxxius 488"].unit == "%"
-    assert infos["Oxxius 561"].unit == "mW"

@@ -59,17 +59,18 @@ POWER_PROPS = ("Power set point", "Power set point (%)")
 POWER_READBACK_PROPS = ("Read Power point", "Monitored power (mW)")
 EMISSION_PROP = "Emission"
 MODEL_PROP = "Model"
-#: Rated power (mW) of each laser head, keyed by the laser's own ``Model``
-#: property. The LaserBoxx adapter only exposes the set point as a percentage of
-#: this rating; the panel shows and edits mW. Values given by the rig's owner.
+#: Nominal power (mW) that 100 % of the LaserBoxx ``Power set point (%)`` means,
+#: keyed by the laser's own ``Model`` property. It is the number at the end of the
+#: model string the laser reports for ``INF?`` (``LBX-638-150``), and was checked
+#: on the rig 2026-12-09 against the laser's raw ``?sp`` (mW) value for each LBX:
+#: 638 33.3333 % = 50 mW, 488 21 % = 42 mW, 405 34 % = 102 mW. The LCX-561 is not
+#: here: its percent did not map this way (30 % read back as 65 mW, not 60 mW), so
+#: it stays in percent until its mapping is known.
 RATED_POWER_MW = {
-    "LBX-405": 350.0,
-    "LBX-488": 240.0,
-    "LCX-561": 240.0,
-    "LBX-638": 180.0,
+    "LBX-405": 300.0,
+    "LBX-488": 200.0,
+    "LBX-638": 150.0,
 }
-#: Lowest settable power (mW) for lasers that cannot go to zero (the 561 LCX).
-MIN_POWER_MW = {"LCX-561": 65.0}
 #: Substring that marks a combiner peripheral as a laser (vs. shutter/flip mirror).
 _LASER_NAME_HINT = "laser"
 
@@ -124,8 +125,8 @@ def find_laser_devices(mmc: CMMCorePlus) -> list[LaserInfo]:
         if rated is not None and unit == "%":
             # show mW: the property is a percentage of the head's rated power
             scale = rated / 100.0
-            lo = MIN_POWER_MW.get(model, 0.0)
-            hi = rated
+            lo = 0.0
+            hi = rated * (hi or 100.0) / 100.0  # the adapter's upper limit
             has_limits = True
             unit = "mW"
         lasers.append(
