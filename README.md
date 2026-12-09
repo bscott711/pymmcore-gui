@@ -40,6 +40,11 @@ What the fork adds on top of upstream:
 - **Multi-ROI / spectral-splitter save** (one file per image-splitter
   sub-region) and **live laser control** for the ASI SPIM rig.
 
+Settings backups: before the GUI replaces `pmm_settings.json` it copies the old
+file to `settings_backups/` beside it, at most one per 10 minutes plus one
+whenever a section would be dropped (a reset to defaults); the newest 50 are
+kept. To restore, close the GUI and copy a backup over `pmm_settings.json`.
+
 Streaming is off by default. To turn it on, add this to `pmm_settings.json` in
 the app's user-data directory (see
 [Settings and Configuration](./CONTRIBUTING.md#settings-and-configuration)).
