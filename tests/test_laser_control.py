@@ -5,6 +5,8 @@ from typing import TYPE_CHECKING, Any, ClassVar
 import pytest
 
 from pymmcore_gui.widgets._laser_control import (
+    POLL_FAST_MS,
+    POLL_SLOW_MS,
     LaserControlWidget,
     config_lines,
     detect_laser_peripherals,
@@ -231,6 +233,7 @@ class FakeLaserBoxxCore(FakeOxxiusCore):
         self.setpoint = {"COM7": 42.0, "COM9": 65.0}  # mW, per port
         self.serial: list[str] = []
         self.refuse = False
+        self.ok_reply = False  # the 561 LCX answers "OK" instead of "P=<mW>"
         self._answer = ""
         for label, model in (("Oxxius 488", "LBX-488"), ("Oxxius 561", "LCX-561")):
             self.library[label] = "Oxxius"
@@ -257,7 +260,7 @@ class FakeLaserBoxxCore(FakeOxxiusCore):
                 self._answer = "????"
             else:
                 self.setpoint[port] = float(command[2:])
-                self._answer = f"P={self.setpoint[port]:.1f}"
+                self._answer = "OK" if self.ok_reply else f"P={self.setpoint[port]:.1f}"
 
     def getSerialPortAnswer(self, port: str, term: str) -> str:
         return self._answer
@@ -308,3 +311,88 @@ def test_unknown_model_falls_back_to_percent(mmcore: CMMCorePlus, qtbot: QtBot) 
     infos = {i.label: i for i in find_laser_devices(core)}  # type: ignore[arg-type]
     assert infos["Oxxius 488"].unit == "%"
     assert infos["Oxxius 488"].port is None
+
+
+def test_ok_reply_to_a_power_write_is_accepted(
+    mmcore: CMMCorePlus, qtbot: QtBot
+) -> None:
+    core = FakeLaserBoxxCore(mmcore)
+    core.ok_reply = True
+    w = _widget(core, qtbot)
+    w._rows["Oxxius 561"].spin.setValue(83.0)
+    assert core.setpoint["COM9"] == 83.0
+    assert "replied" not in w._status.text()
+    assert w._rows["Oxxius 561"].spin.value() == 83.0
+
+
+def _shown(core: FakeLaserBoxxCore, qtbot: QtBot) -> LaserControlWidget:
+    w = _widget(core, qtbot)
+    w.show()
+    w._poll_timer.stop()  # the tests step the poller by hand
+    return w
+
+
+def test_poll_follows_the_readback_then_slows_down(
+    mmcore: CMMCorePlus, qtbot: QtBot
+) -> None:
+    core = FakeLaserBoxxCore(mmcore)
+    w = _shown(core, qtbot)
+    row = w._rows["Oxxius 561"]
+    w._kick_polling()
+    assert w._poll_timer.interval() == POLL_FAST_MS
+    core.props["Oxxius 561"]["Monitored power (mW)"] = "121.3"  # ramping
+    w._poll()
+    assert row.readback.text() == "now 121.3 mW (settling)"
+    assert w._poll_timer.interval() == POLL_FAST_MS
+    core.props["Oxxius 561"]["Monitored power (mW)"] = "83.4"
+    w._poll()
+    assert row.readback.text() == "now 83.4 mW (settling)"
+    for _ in range(3):  # three quiet polls in a row
+        assert w._poll_timer.interval() == POLL_FAST_MS
+        w._poll()
+    assert row.readback.text() == "now 83.4 mW"
+    assert w._poll_timer.interval() == POLL_SLOW_MS
+    core.props["Oxxius 561"]["Monitored power (mW)"] = "100.0"  # moves again
+    w._poll()
+    assert w._poll_timer.interval() == POLL_FAST_MS
+
+
+def test_a_write_restarts_fast_polling(mmcore: CMMCorePlus, qtbot: QtBot) -> None:
+    core = FakeLaserBoxxCore(mmcore)
+    w = _shown(core, qtbot)
+    for _ in range(4):
+        w._poll()
+    assert w._poll_timer.interval() == POLL_SLOW_MS
+    w._rows["Oxxius 488"].spin.setValue(100.0)
+    assert w._poll_timer.interval() == POLL_FAST_MS
+    assert w._poll_timer.isActive()
+
+
+def test_polling_only_reads(mmcore: CMMCorePlus, qtbot: QtBot) -> None:
+    core = FakeLaserBoxxCore(mmcore)
+    w = _shown(core, qtbot)
+    before = (list(core.serial), list(core.sets))
+    spin = w._rows["Oxxius 488"].spin.value()
+    for _ in range(5):
+        w._poll()
+    assert (core.serial, core.sets) == before
+    assert w._rows["Oxxius 488"].spin.value() == spin
+
+
+def test_polling_pauses_during_an_mda_and_when_hidden(
+    mmcore: CMMCorePlus, qtbot: QtBot
+) -> None:
+    core = FakeLaserBoxxCore(mmcore)
+    w = _shown(core, qtbot)
+    w._on_mda_started()
+    assert not w._poll_timer.isActive()
+    w._poll()  # a stray tick during the run does nothing
+    assert not w._poll_timer.isActive()
+    w._on_mda_finished()
+    assert w._poll_timer.isActive()
+    w._poll_timer.stop()
+    w.hide()
+    core.props["Oxxius 561"]["Monitored power (mW)"] = "200.0"
+    w._poll()  # hidden: no reading, only a slow re-check
+    assert w._rows["Oxxius 561"].readback.text() == "now 12.0 mW"
+    assert w._poll_timer.interval() == POLL_SLOW_MS
