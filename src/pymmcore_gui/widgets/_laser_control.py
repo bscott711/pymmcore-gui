@@ -59,18 +59,22 @@ POWER_PROPS = ("Power set point", "Power set point (%)")
 POWER_READBACK_PROPS = ("Read Power point", "Monitored power (mW)")
 EMISSION_PROP = "Emission"
 MODEL_PROP = "Model"
-#: Nominal power (mW) that 100 % of the LaserBoxx ``Power set point (%)`` means,
-#: keyed by the laser's own ``Model`` property. It is the number at the end of the
-#: model string the laser reports for ``INF?`` (``LBX-638-150``), and was checked
-#: on the rig 2026-12-09 against the laser's raw ``?sp`` (mW) value for each LBX:
-#: 638 33.3333 % = 50 mW, 488 21 % = 42 mW, 405 34 % = 102 mW. The LCX-561 is not
-#: here: its percent did not map this way (30 % read back as 65 mW, not 60 mW), so
-#: it stays in percent until its mapping is known.
-RATED_POWER_MW = {
-    "LBX-405": 300.0,
-    "LBX-488": 200.0,
-    "LBX-638": 150.0,
+#: Power range (mW) the panel offers for each laser head, keyed by the laser's own
+#: ``Model`` property. Maximums are the ones written on the combiner (given by the
+#: rig's owner); the 561 LCX cannot go below 65 mW. The panel sets power with the
+#: laser's raw ``p <mW>`` command and reads it with ``?sp``, because the
+#: LaserBoxx adapter only exposes a percentage that is relative to the nominal
+#: rating in the model name (150/200/300/200 mW) and stops at 110 % of it.
+#: ``p <mW>`` replies ``P=<mW>``; ``?sp`` replies the set point in mW (both
+#: checked on the rig 2026-12-09 for the 638).
+POWER_RANGE_MW = {
+    "LBX-405": (0.0, 350.0),
+    "LBX-488": (0.0, 240.0),
+    "LCX-561": (65.0, 240.0),
+    "LBX-638": (0.0, 180.0),
 }
+_SERIAL_TERM = "\r"
+_SERIAL_REPLY_TERM = "\r\n"
 #: Substring that marks a combiner peripheral as a laser (vs. shutter/flip mirror).
 _LASER_NAME_HINT = "laser"
 
@@ -89,9 +93,9 @@ class LaserInfo:
     maximum: float
     has_limits: bool
     unit: str
-    #: displayed value = property value * scale (mW per percent for rated lasers)
-    scale: float = 1.0
     model: str = ""
+    #: serial port label for raw mW commands (None: use the property)
+    port: str | None = None
 
 
 def _safe(fn: Callable[..., Any], *args: Any, default: Any = None) -> Any:
@@ -120,13 +124,12 @@ def find_laser_devices(mmc: CMMCorePlus) -> list[LaserInfo]:
             has_limits = hi > lo
         model = str(_safe(mmc.getProperty, label, MODEL_PROP, default=""))
         unit = "%" if "(%)" in power else ""
-        scale = 1.0
-        rated = RATED_POWER_MW.get(model)
-        if rated is not None and unit == "%":
-            # show mW: the property is a percentage of the head's rated power
-            scale = rated / 100.0
-            lo = 0.0
-            hi = rated * (hi or 100.0) / 100.0  # the adapter's upper limit
+        port: str | None = None
+        if model in POWER_RANGE_MW and unit == "%":
+            # LaserBoxx laser we know: edit mW through the laser's own command
+            port = str(_safe(mmc.getProperty, label, "Port", default="")) or None
+        if port is not None:
+            lo, hi = POWER_RANGE_MW[model]
             has_limits = True
             unit = "mW"
         lasers.append(
@@ -139,7 +142,7 @@ def find_laser_devices(mmc: CMMCorePlus) -> list[LaserInfo]:
                 maximum=hi,
                 has_limits=has_limits,
                 unit=unit,
-                scale=scale,
+                port=port,
                 model=model,
             )
         )
@@ -224,12 +227,6 @@ class _LaserRow:
 
     def widgets(self) -> tuple[QWidget, ...]:
         return (self.name, self.emission, self.slider, self.spin, self.readback)
-
-    def to_display(self, prop_value: float) -> float:
-        return prop_value * self.info.scale
-
-    def to_prop(self, display_value: float) -> float:
-        return display_value / self.info.scale
 
     # slider <-> value mapping (only when the property has limits)
     def value_to_slider(self, value: float) -> int:
@@ -413,8 +410,7 @@ class LaserControlWidget(QWidget):
         info = row.info
         mmc = self._mmc
         try:
-            value = float(mmc.getProperty(info.label, info.power_prop))
-            self._show_power(row, row.to_display(value))
+            self._show_power(row, self._read_power(info))
             if info.has_emission:
                 row.emission.setChecked(
                     self._emission_is_on(mmc.getProperty(info.label, EMISSION_PROP))
@@ -422,6 +418,23 @@ class LaserControlWidget(QWidget):
             self._read_back(row)
         except Exception as e:
             self._status.setText(f"Could not read {info.label}: {e}")
+
+    def _read_power(self, info: LaserInfo) -> float:
+        """The laser's power set point in the panel's unit (mW or the property)."""
+        if info.port is None:
+            return float(self._mmc.getProperty(info.label, info.power_prop))
+        self._mmc.setSerialPortCommand(info.port, "?sp", _SERIAL_TERM)
+        return float(self._mmc.getSerialPortAnswer(info.port, _SERIAL_REPLY_TERM))
+
+    def _set_power_value(self, info: LaserInfo, value: float) -> None:
+        if info.port is None:
+            self._mmc.setProperty(info.label, info.power_prop, value)
+            return
+        self._mmc.setSerialPortCommand(info.port, f"p {value:.1f}", _SERIAL_TERM)
+        reply = str(self._mmc.getSerialPortAnswer(info.port, _SERIAL_REPLY_TERM))
+        if not reply.strip().upper().startswith("P="):
+            msg = f"laser replied {reply.strip()!r} to p {value:.1f}"
+            raise RuntimeError(msg)
 
     def _read_back(self, row: _LaserRow) -> None:
         info = row.info
@@ -502,7 +515,7 @@ class LaserControlWidget(QWidget):
     def _write_power(self, row: _LaserRow, value: float) -> None:
         info = row.info
         try:
-            self._mmc.setProperty(info.label, info.power_prop, row.to_prop(value))
+            self._set_power_value(info, value)
         except Exception as e:
             logger.warning("Could not set %s %s: %s", info.label, info.power_prop, e)
             self._status.setText(f"Could not set {info.label} power: {e}")

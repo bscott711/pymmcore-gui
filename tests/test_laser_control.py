@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 
@@ -219,20 +219,27 @@ def test_config_lines() -> None:
 
 
 class FakeLaserBoxxCore(FakeOxxiusCore):
-    """Standalone ``Oxxius`` LaserBoxx devices: percent set point plus a Model."""
+    """Standalone ``Oxxius`` LaserBoxx devices on their own serial ports."""
+
+    PORTS: ClassVar[dict[str, str]] = {"Oxxius 488": "COM7", "Oxxius 561": "COM9"}
 
     def __init__(self, real: CMMCorePlus) -> None:
         super().__init__(real, loaded_lasers=False)
         self.library = {}
         self.parent = {}
         self.props = {}
+        self.setpoint = {"COM7": 42.0, "COM9": 65.0}  # mW, per port
+        self.serial: list[str] = []
+        self.refuse = False
+        self._answer = ""
         for label, model in (("Oxxius 488", "LBX-488"), ("Oxxius 561", "LCX-561")):
             self.library[label] = "Oxxius"
             self.props[label] = {
-                "Power set point (%)": "50.0000",
+                "Power set point (%)": "21.0",
                 "Monitored power (mW)": "12.0",
                 "Emission": "On",
                 "Model": model,
+                "Port": self.PORTS[label],
             }
 
     def getPropertyUpperLimit(self, label: str, prop: str) -> float:
@@ -241,29 +248,58 @@ class FakeLaserBoxxCore(FakeOxxiusCore):
     def hasPropertyLimits(self, label: str, prop: str) -> bool:
         return prop == "Power set point (%)"
 
+    def setSerialPortCommand(self, port: str, command: str, term: str) -> None:
+        self.serial.append(f"{port}:{command}")
+        if command == "?sp":
+            self._answer = f"{self.setpoint[port]:.1f}"
+        elif command.startswith("p "):
+            if self.refuse:
+                self._answer = "????"
+            else:
+                self.setpoint[port] = float(command[2:])
+                self._answer = f"P={self.setpoint[port]:.1f}"
 
-def test_rated_lasers_are_shown_in_mw(mmcore: CMMCorePlus, qtbot: QtBot) -> None:
-    core = FakeLaserBoxxCore(mmcore)
-    w = _widget(core, qtbot)
-    r488, r561 = w._rows["Oxxius 488"], w._rows["Oxxius 561"]
-    assert r488.info.unit == "mW"
-    # 110 % (the adapter's limit) of the 200 mW nominal rating
-    assert (r488.spin.minimum(), r488.spin.maximum()) == (0.0, pytest.approx(220.0))
-    assert r488.spin.value() == 100.0  # 50 % of 200 mW
-    assert r488.readback.text() == "now 12.0 mW"
-    assert r561.info.unit == "%"  # LCX percent mapping unverified: stays percent
-    assert core.sets == []
+    def getSerialPortAnswer(self, port: str, term: str) -> str:
+        return self._answer
 
 
-def test_mw_edit_is_written_as_percent_of_rating(
+def test_known_lasers_are_shown_in_mw_with_their_range(
     mmcore: CMMCorePlus, qtbot: QtBot
 ) -> None:
     core = FakeLaserBoxxCore(mmcore)
     w = _widget(core, qtbot)
-    w._rows["Oxxius 488"].spin.setValue(50.0)  # 50 of 200 mW = 25 %
-    assert core.sets == [("Oxxius 488", "Power set point (%)", pytest.approx(25.0))]
-    w._rows["Oxxius 488"].slider.setValue(1000)  # slider top = 110 %
-    assert core.sets[-1] == ("Oxxius 488", "Power set point (%)", pytest.approx(110.0))
+    r488, r561 = w._rows["Oxxius 488"], w._rows["Oxxius 561"]
+    assert r488.info.unit == r561.info.unit == "mW"
+    assert (r488.spin.minimum(), r488.spin.maximum()) == (0.0, 240.0)
+    assert (r561.spin.minimum(), r561.spin.maximum()) == (65.0, 240.0)
+    assert r488.spin.value() == 42.0  # the laser's own ?sp, not the percent
+    assert r488.readback.text() == "now 12.0 mW"
+    assert core.sets == []  # reading never writes a property
+    assert all(c.endswith("?sp") for c in core.serial)  # nor a set command
+
+
+def test_mw_edit_sends_p_command_to_the_laser_port(
+    mmcore: CMMCorePlus, qtbot: QtBot
+) -> None:
+    core = FakeLaserBoxxCore(mmcore)
+    w = _widget(core, qtbot)
+    w._rows["Oxxius 488"].spin.setValue(150.0)
+    assert core.serial[-1] == "COM7:p 150.0"
+    assert core.setpoint["COM7"] == 150.0
+    w._rows["Oxxius 561"].slider.setValue(1000)  # top of the range
+    assert core.serial[-1] == "COM9:p 240.0"
+    assert core.sets == []  # the percent property is never touched
+
+
+def test_refused_mw_write_snaps_back_and_reports(
+    mmcore: CMMCorePlus, qtbot: QtBot
+) -> None:
+    core = FakeLaserBoxxCore(mmcore)
+    w = _widget(core, qtbot)
+    core.refuse = True
+    w._rows["Oxxius 488"].spin.setValue(200.0)
+    assert w._rows["Oxxius 488"].spin.value() == 42.0
+    assert "replied" in w._status.text()
 
 
 def test_unknown_model_falls_back_to_percent(mmcore: CMMCorePlus, qtbot: QtBot) -> None:
@@ -271,3 +307,4 @@ def test_unknown_model_falls_back_to_percent(mmcore: CMMCorePlus, qtbot: QtBot) 
     core.props["Oxxius 488"]["Model"] = "LBX-999"
     infos = {i.label: i for i in find_laser_devices(core)}  # type: ignore[arg-type]
     assert infos["Oxxius 488"].unit == "%"
+    assert infos["Oxxius 488"].port is None
