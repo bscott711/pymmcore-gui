@@ -58,6 +58,18 @@ POWER_PROPS = ("Power set point", "Power set point (%)")
 #: Optional read-only monitored-power property (combiner adapter).
 POWER_READBACK_PROPS = ("Read Power point", "Monitored power (mW)")
 EMISSION_PROP = "Emission"
+MODEL_PROP = "Model"
+#: Rated power (mW) of each laser head, keyed by the laser's own ``Model``
+#: property. The LaserBoxx adapter only exposes the set point as a percentage of
+#: this rating; the panel shows and edits mW. Values given by the rig's owner.
+RATED_POWER_MW = {
+    "LBX-405": 350.0,
+    "LBX-488": 240.0,
+    "LCX-561": 240.0,
+    "LBX-638": 180.0,
+}
+#: Lowest settable power (mW) for lasers that cannot go to zero (the 561 LCX).
+MIN_POWER_MW = {"LCX-561": 65.0}
 #: Substring that marks a combiner peripheral as a laser (vs. shutter/flip mirror).
 _LASER_NAME_HINT = "laser"
 
@@ -76,6 +88,9 @@ class LaserInfo:
     maximum: float
     has_limits: bool
     unit: str
+    #: displayed value = property value * scale (mW per percent for rated lasers)
+    scale: float = 1.0
+    model: str = ""
 
 
 def _safe(fn: Callable[..., Any], *args: Any, default: Any = None) -> Any:
@@ -102,6 +117,17 @@ def find_laser_devices(mmc: CMMCorePlus) -> list[LaserInfo]:
             lo = float(_safe(mmc.getPropertyLowerLimit, label, power, default=0.0))
             hi = float(_safe(mmc.getPropertyUpperLimit, label, power, default=0.0))
             has_limits = hi > lo
+        model = str(_safe(mmc.getProperty, label, MODEL_PROP, default=""))
+        unit = "%" if "(%)" in power else ""
+        scale = 1.0
+        rated = RATED_POWER_MW.get(model)
+        if rated is not None and unit == "%":
+            # show mW: the property is a percentage of the head's rated power
+            scale = rated / 100.0
+            lo = MIN_POWER_MW.get(model, 0.0)
+            hi = rated
+            has_limits = True
+            unit = "mW"
         lasers.append(
             LaserInfo(
                 label=label,
@@ -111,7 +137,9 @@ def find_laser_devices(mmc: CMMCorePlus) -> list[LaserInfo]:
                 minimum=lo,
                 maximum=hi,
                 has_limits=has_limits,
-                unit="%" if "(%)" in power else "",
+                unit=unit,
+                scale=scale,
+                model=model,
             )
         )
     return lasers
@@ -195,6 +223,12 @@ class _LaserRow:
 
     def widgets(self) -> tuple[QWidget, ...]:
         return (self.name, self.emission, self.slider, self.spin, self.readback)
+
+    def to_display(self, prop_value: float) -> float:
+        return prop_value * self.info.scale
+
+    def to_prop(self, display_value: float) -> float:
+        return display_value / self.info.scale
 
     # slider <-> value mapping (only when the property has limits)
     def value_to_slider(self, value: float) -> int:
@@ -379,7 +413,7 @@ class LaserControlWidget(QWidget):
         mmc = self._mmc
         try:
             value = float(mmc.getProperty(info.label, info.power_prop))
-            self._show_power(row, value)
+            self._show_power(row, row.to_display(value))
             if info.has_emission:
                 row.emission.setChecked(
                     self._emission_is_on(mmc.getProperty(info.label, EMISSION_PROP))
@@ -467,7 +501,7 @@ class LaserControlWidget(QWidget):
     def _write_power(self, row: _LaserRow, value: float) -> None:
         info = row.info
         try:
-            self._mmc.setProperty(info.label, info.power_prop, value)
+            self._mmc.setProperty(info.label, info.power_prop, row.to_prop(value))
         except Exception as e:
             logger.warning("Could not set %s %s: %s", info.label, info.power_prop, e)
             self._status.setText(f"Could not set {info.label} power: {e}")

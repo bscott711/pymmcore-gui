@@ -216,3 +216,58 @@ def test_config_lines() -> None:
         "Device,A laser source 1,OxxiusCombiner,A laser source 1\n"
         "Parent,A laser source 1,Combiner"
     )
+
+
+class FakeLaserBoxxCore(FakeOxxiusCore):
+    """Standalone ``Oxxius`` LaserBoxx devices: percent set point plus a Model."""
+
+    def __init__(self, real: CMMCorePlus) -> None:
+        super().__init__(real, loaded_lasers=False)
+        self.library = {}
+        self.parent = {}
+        self.props = {}
+        for label, model in (("Oxxius 488", "LBX-488"), ("Oxxius 561", "LCX-561")):
+            self.library[label] = "Oxxius"
+            self.props[label] = {
+                "Power set point (%)": "50.0000",
+                "Monitored power (mW)": "12.0",
+                "Emission": "On",
+                "Model": model,
+            }
+
+    def getPropertyUpperLimit(self, label: str, prop: str) -> float:
+        return 110.0
+
+    def hasPropertyLimits(self, label: str, prop: str) -> bool:
+        return prop == "Power set point (%)"
+
+
+def test_rated_lasers_are_shown_in_mw(mmcore: CMMCorePlus, qtbot: QtBot) -> None:
+    core = FakeLaserBoxxCore(mmcore)
+    w = _widget(core, qtbot)
+    r488, r561 = w._rows["Oxxius 488"], w._rows["Oxxius 561"]
+    assert r488.info.unit == r561.info.unit == "mW"
+    assert (r488.spin.minimum(), r488.spin.maximum()) == (0.0, 240.0)
+    assert (r561.spin.minimum(), r561.spin.maximum()) == (65.0, 240.0)
+    assert r488.spin.value() == 120.0  # 50 % of 240 mW
+    assert r488.readback.text() == "now 12.0 mW"
+    assert core.sets == []
+
+
+def test_mw_edit_is_written_as_percent_of_rating(
+    mmcore: CMMCorePlus, qtbot: QtBot
+) -> None:
+    core = FakeLaserBoxxCore(mmcore)
+    w = _widget(core, qtbot)
+    w._rows["Oxxius 488"].spin.setValue(60.0)  # 60 of 240 mW = 25 %
+    assert core.sets == [("Oxxius 488", "Power set point (%)", pytest.approx(25.0))]
+    w._rows["Oxxius 561"].slider.setValue(1000)  # slider top = 240 mW = 100 %
+    assert core.sets[-1] == ("Oxxius 561", "Power set point (%)", pytest.approx(100.0))
+
+
+def test_unknown_model_falls_back_to_percent(mmcore: CMMCorePlus, qtbot: QtBot) -> None:
+    core = FakeLaserBoxxCore(mmcore)
+    core.props["Oxxius 488"]["Model"] = "LBX-999"
+    infos = {i.label: i for i in find_laser_devices(core)}  # type: ignore[arg-type]
+    assert infos["Oxxius 488"].unit == "%"
+    assert infos["Oxxius 561"].unit == "mW"
