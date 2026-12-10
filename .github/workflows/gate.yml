@@ -95,6 +95,27 @@ jobs:
           v=$(uv run python -c "import pymmcore; print(pymmcore.__version__.split('.')[3])")
           echo "version=$v" >> "$GITHUB_OUTPUT"
 
+      # Some windows-2025-vs2026 images (20261207) have no `unzip` on Git bash's PATH, which
+      # the adapters action below calls ("unzip: command not found", exit 127, seen
+      # 2026-12-10 on 2 of 3 jobs). Provide it with 7-Zip when it is missing.
+      - name: Provide unzip on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/shim"
+            cat > "$RUNNER_TEMP/shim/unzip" <<'SH'
+          #!/usr/bin/env bash
+          # the one form the adapters action uses: unzip -o ARCHIVE -d DIR
+          [ "$1" = -o ] && shift
+          archive=$1; shift
+          [ "$1" = -d ] && dest=$2
+          7z x -y "$archive" "-o$dest" >/dev/null
+          SH
+            chmod +x "$RUNNER_TEMP/shim/unzip"
+            cygpath -w "$RUNNER_TEMP/shim" >> "$GITHUB_PATH"
+          fi
+
       # pymmcore-plus/setup-mm-test-adapters, pinned by commit (main on 2026-12-09)
       - uses: pymmcore-plus/setup-mm-test-adapters@31681c9af4676362575c4e631f02474f37920e81
         with:
