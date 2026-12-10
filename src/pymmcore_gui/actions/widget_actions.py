@@ -47,6 +47,7 @@ class WidgetAction(ActionKey):
     CAMERA_ALIGNMENT = "pymmcore_gui.camera_alignment_widget"
     ARGUS_QC = "pymmcore_gui.argus_qc_widget"
     LED_CONTROL = "pymmcore_gui.led_control_widget"
+    LASER_CONTROL = "pymmcore_gui.laser_control_widget"
 
 
 # ######################## Functions that create widgets #########################
@@ -275,6 +276,13 @@ def create_led_control_widget(parent: QWidget) -> QWidget:
     return LedControlWidget(parent=parent, mmcore=_get_core(parent))  # type: ignore[return-value]
 
 
+def create_laser_control_widget(parent: QWidget) -> QWidget:
+    """Create the Oxxius laser power panel."""
+    from pymmcore_gui.widgets._laser_control import LaserControlWidget
+
+    return LaserControlWidget(parent=parent, mmcore=_get_core(parent))  # type: ignore[return-value]
+
+
 # ######################## WidgetAction Enum #########################
 
 
@@ -426,6 +434,14 @@ show_led_control = WidgetActionInfo(
     text="Epi LEDs (TGLED)",
     icon="mdi:led-on",
     create_widget=create_led_control_widget,
+    dock_area=DockWidgetArea.RightDockWidgetArea,
+)
+
+show_laser_control = WidgetActionInfo(
+    key=WidgetAction.LASER_CONTROL,
+    text="Lasers (Oxxius)",
+    icon="mdi:laser-pointer",
+    create_widget=create_laser_control_widget,
     dock_area=DockWidgetArea.RightDockWidgetArea,
 )
 

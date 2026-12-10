@@ -277,6 +277,7 @@ class MicroManagerGUI(QMainWindow):
             WidgetAction.CAMERA_ALIGNMENT,
             WidgetAction.ARGUS_QC,
             WidgetAction.LED_CONTROL,
+            WidgetAction.LASER_CONTROL,
         ],
         Menu.HELP: [],
     }
