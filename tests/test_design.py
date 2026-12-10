@@ -44,3 +44,25 @@ def test_unselected_dock_tab_text_uses_window_text(qtbot: QtBot) -> None:
             )
     finally:
         qapp.setPalette(old_palette)
+
+
+def test_a_dock_deleted_before_its_tab_is_repolished_raises_nothing(
+    qtbot: QtBot,
+) -> None:
+    """The deferred re-polish of a new dock's tab must survive the dock's deletion.
+
+    Seen on Windows CI as "wrapped C/C++ object of type CDockWidget has been deleted"
+    in the Qt event loop (test_main_window, camera alignment dock).
+    """
+    from pymmcore_gui._qt.QtCore import QCoreApplication, QEvent
+
+    win = QMainWindow()
+    qtbot.addWidget(win)
+    dm = CDockManager(win)
+    apply_dock_style(dm)
+    dock = CDockWidget("Gone", win)
+    dock.setWidget(QLabel("x"))
+    dm.addDockWidget(DockWidgetArea.CenterDockWidgetArea, dock)
+    dock.deleteLater()  # deleted while the singleShot(0) is still queued
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    qtbot.wait(20)  # pytest-qt fails the test on an exception raised in the event loop

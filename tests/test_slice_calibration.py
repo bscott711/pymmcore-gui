@@ -653,7 +653,7 @@ def _slope_literal_offences(files: dict[str, str]) -> list[str]:
 
 def _src_files() -> dict[str, str]:
     return {
-        str(p.relative_to(_SRC)): p.read_text(encoding="utf-8")
+        p.relative_to(_SRC).as_posix(): p.read_text(encoding="utf-8")
         for p in _SRC.rglob("*.py")
     }
 

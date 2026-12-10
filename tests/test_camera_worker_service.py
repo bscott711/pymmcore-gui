@@ -610,6 +610,13 @@ def test_health_tick_logs_state_and_reports_dead_worker_once(
                 "report_background_exception",
                 report,
             ),
+            # a fixed commit figure: the real one is the runner's (15.6 GiB free on
+            # Windows CI, under the 16 GiB low mark, so it would report a second
+            # exception); this test is about dead workers
+            patch(
+                "pymmcore_gui.asi_z_stack.camera_worker_service.available_commit_bytes",
+                return_value=64 * 1024**3,
+            ),
             caplog.at_level(logging.INFO),
         ):
             svc._health_tick()
