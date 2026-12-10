@@ -8,8 +8,6 @@ real CDockManager), so no Micro-Manager and no ``mmcore`` fixture is needed.
 from __future__ import annotations
 
 import gc
-import pathlib
-import sys
 import time
 import types
 import weakref
@@ -30,9 +28,6 @@ from pymmcore_gui._qt.QtAds import CDockManager, CDockWidget
 from pymmcore_gui._qt.QtCore import QCoreApplication, QEvent
 from pymmcore_gui._qt.QtWidgets import QApplication, QMainWindow, QWidget
 from pymmcore_gui._settings import SettingsV1, WindowSettingsV1
-
-sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "tmp_probe"))
-from pins import dump_pins
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -134,23 +129,21 @@ if TYPE_CHECKING:
 
 
 def live_stores() -> int:
+    # ndv's MainThreadInvoker keeps the last callable it was given in
+    # ``_current_callable`` (a closure over the viewer and its data response) for as
+    # long as the invoker lives: when a closed viewer's response lands after the
+    # newer runs' ones, that closure pins the closed viewer's whole store. That is
+    # ndv's hold, not this manager's, and whether it is still there when we count
+    # depends on thread-pool timing (every run on a slow Windows CI runner, 2026-12-10;
+    # seen once in a while on Linux as well). Drop those holds so the count shows
+    # only what the manager and the viewers' own references keep.
+    from ndv.views._qt._main_thread import MainThreadInvoker
+
+    for obj in gc.get_objects():
+        if isinstance(obj, MainThreadInvoker):
+            obj._current_callable = None
     gc.collect()
     return sum(isinstance(o, NumpyDisplayStore) for o in gc.get_objects())
-
-
-def settle_until(rig: _Rig, done: Callable[[], bool], rounds: int = 40) -> None:
-    """Settle until *done()* holds, for at most *rounds* settles (then return anyway).
-
-    The last owners of a store (deferred deletes, ndv's coalesced timers and its
-    asynchronous data responses) release it a few event-loop turns after the close.
-    A fixed single settle is enough on Linux; on Windows (15.6 ms timer ticks) it
-    sometimes was not, leaving one store counted as live (2 of 4 CI runs on
-    2026-12-10). The caller still asserts, so a store that is really pinned fails.
-    """
-    for _ in range(rounds):
-        if done():
-            return
-        rig.settle()
 
 
 @pytest.fixture
@@ -212,7 +205,6 @@ def test_closing_a_dock_frees_its_store_and_lock_state(make_rig: MakeRig) -> Non
     assert not rig.mgr._locked_axes
     assert not rig.mgr._lock_listeners
     assert "Camera-1" not in rig.mgr._mda_camera_viewers
-    settle_until(rig, lambda: live_stores() - base == len(LABELS) - 1)
     assert live_stores() - base == len(LABELS) - 1
     assert len(rig.mda_docks()) == len(LABELS) - 1
 
@@ -263,13 +255,8 @@ def test_closing_current_runs_tab_mid_acquisition(
     rig.run()
     rig.run()
     assert not errors
-    settle_until(
-        rig, lambda: closed_store() is None and live_stores() - base <= len(LABELS)
-    )
     gc.collect()
     assert closed_store() is None
-    if live_stores() - base > len(LABELS):
-        dump_pins(NumpyDisplayStore, f"close_after={close_after} base={base}")
     assert live_stores() - base <= len(LABELS)
 
 

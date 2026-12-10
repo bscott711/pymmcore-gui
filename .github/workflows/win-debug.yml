@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: [m1, m2, m3, m4, m5, m6, m7, m8]
+        job: [g1, g2, g3, g4, g5, mda1, mda2, mda3, mda4]
     env:
       UV_FROZEN: 1
       UV_NO_SYNC: 1
@@ -78,9 +78,13 @@ jobs:
         shell: bash
         run: |
           set +e
-          export PINS_OUT="$PWD/pins.log"
-          for i in 1; do
-            uv run pytest -q -p no:cacheprovider --tb=line tests/test_mda_dock_retention.py 2>&1 | grep -a " passed\| failed\|^FAILED" || true
-          done
-          echo "== pins.log"; head -300 pins.log || true
-# touch
+          run() { uv run pytest -q -p no:cacheprovider --tb=short -m "not requires_gpu" "$@" 2>&1 | grep -av DEBUG | grep -a " passed\| failed\|ERROR at\|TEARDOWN\|^FAILED\|^ERROR\|^E  " | head -12; }
+          MW='tests/test_main_window.py -k "not test_main_window or property_browser"'
+          case "${{ matrix.job }}" in
+          g1) run tests/test_acquisition_record.py tests/test_actions.py tests/test_alignment_layers.py tests/test_app.py tests/test_main_window.py -k "not test_main_window or property_browser" ;;
+          g2) run $(ls tests/test_argus*.py) tests/test_main_window.py -k "not test_main_window or property_browser" ;;
+          g3) run $(ls tests/test_asi*.py) tests/test_async_writer.py tests/test_bundle.py tests/test_main_window.py -k "not test_main_window or property_browser" ;;
+          g4) run tests/test_camera_alignment_widget.py tests/test_camera_crop.py tests/test_camera_worker_service.py tests/test_cli.py tests/test_commit_headroom.py tests/test_config_save.py tests/test_main_window.py -k "not test_main_window or property_browser" ;;
+          g5) run $(ls tests/test_crisp*.py) tests/test_main_window.py -k "not test_main_window or property_browser" ;;
+          mda*) run tests/test_mda_dock_retention.py ;;
+          esac
