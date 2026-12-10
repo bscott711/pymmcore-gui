@@ -27,7 +27,7 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 45
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
@@ -35,6 +35,7 @@ jobs:
     env:
       UV_FROZEN: 1
       UV_NO_SYNC: 1
+      PYTHONUNBUFFERED: 1 # a hung run still shows the last test in the log
       PMM_REQUIRE_MM: 1 # a missing Micro-Manager fails the run instead of skipping tests
     steps:
       - uses: actions/checkout@v6

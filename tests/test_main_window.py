@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import gc
 import sys
 import urllib.error
 from typing import TYPE_CHECKING, cast
@@ -53,7 +54,12 @@ def test_main_window_widget_actions(
         except urllib.error.URLError as exc:
             # the install dialog lists the Micro-Manager versions from the download
             # server (HTTP 404 from the CI runners on 2026-12-09); not our code
-            pytest.skip(f"needs the Micro-Manager download server: {exc}")
+            reason = f"needs the Micro-Manager download server: {exc}"
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()  # else its socket is reported as unraisable in a later test
+            del exc
+            gc.collect()
+            pytest.skip(reason)
         assert w_action in gui._qactions
     if isinstance(wdg, QDialog):
         ...
