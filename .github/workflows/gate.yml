@@ -28,8 +28,8 @@ jobs:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 50
-    # Windows is advisory until it has been green twice (user decision 2026-12-09); the 16
-    # Windows-only failures were fixed in ci/windows-fixes, then `advisory` goes to false.
+    # Windows was advisory until its 16 Windows-only failures were fixed (user decision
+    # 2026-12-09); it is a gate now (`advisory: false`).
     continue-on-error: ${{ matrix.advisory }}
     strategy:
       fail-fast: false
@@ -53,7 +53,7 @@ jobs:
           - os: windows-latest
             pytest_args: -m "not requires_gpu"
             gpu_pass: true
-            advisory: true
+            advisory: false
     env:
       UV_FROZEN: 1
       UV_NO_SYNC: 1
