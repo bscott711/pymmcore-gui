@@ -143,6 +143,10 @@ module and its `main`.
 - EPI mode (`feat/epi-mode-toggle`, a950c72) is merged into main through `feat/epi-mode-integration` and lives in
   `src/pymmcore_gui/epi/`; the rig runs it from `rig-deploy` since 2026-12-05. The EPI findings (ids EPI-)
   follow in a separate change.
+- EPI strobe (`epi/_strobe.py`, off by default, [docs/epi_mode.md](docs/epi_mode.md#stroboscopic-illumination-strobe)): Orca
+  programmable output -> PLogic BNC2 -> cells 6 (delay) and 7 (width) -> BNC4 -> TGLED TTL IN. The 2026-11-18 rule "never write
+  Orca trigger properties" is lifted for the `OUTPUT TRIGGER ...` properties only (user, 2026-12-09); `TriggerMode` stays untouched.
+  It must restore on every exit path (percent 0, then `TTL X=0`, Orca output, PLogic) and never touch OPM's cells 9-12 or BNCs 1, 3, 5-8.
 - Pixel size differs per mode: OPM (Kinetix) 0.136 um is a cfg preset (`Pixel_OPM_136nm`) bound to a Tiger pre-init value; EPI
   (Orca) 0.065 um is the setting `epi.camera.pixel_size_um`, read through `epi_pixel_size_um()`. The XY card's lead screw pitch
   (`31CCA X?` must read `XY:RAo`) lives on the controller; the app writes neither. See [docs/rig-hardware-settings.md](docs/rig-hardware-settings.md).
