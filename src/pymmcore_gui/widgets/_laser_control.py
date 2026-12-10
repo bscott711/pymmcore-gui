@@ -18,6 +18,12 @@ Writes are immediate and go straight to the laser (the laser remembers its own
 set point; nothing is saved to the app settings). A power edit writes once, on
 slider release or spinbox commit. The panel locks itself while an MDA is
 running so it cannot interleave serial commands with the engine.
+
+The "now ... mW" readback is polled while the panel is visible: every
+``POLL_FAST_MS`` after a write, an emission change or whenever a reading is still
+moving, and every ``POLL_SLOW_MS`` once ``_STABLE_POLLS`` polls in a row agree.
+Polling only reads the monitored power; it never writes a set point, never touches
+the emission check box, and stops for the length of an acquisition.
 """
 
 from __future__ import annotations
@@ -27,7 +33,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
-from pymmcore_gui._qt.QtCore import Qt
+from pymmcore_gui._qt.QtCore import Qt, QTimer
 from pymmcore_gui._qt.QtWidgets import (
     QCheckBox,
     QDoubleSpinBox,
@@ -79,6 +85,18 @@ _SERIAL_REPLY_TERM = "\r\n"
 _LASER_NAME_HINT = "laser"
 
 _SLIDER_STEPS = 1000
+
+#: Readback polling: fast while the power is moving, slow once it has settled.
+POLL_FAST_MS = 750
+POLL_SLOW_MS = 5000
+#: Consecutive polls with no movement before polling slows down.
+_STABLE_POLLS = 3
+#: Two readings closer than this (mW, or 1 % of the reading, whichever is larger)
+#: count as "not moving"; the diode's own noise is about a milliwatt.
+_STABLE_TOL_MW = 1.0
+#: Replies a laser gives to ``p <mW>`` when it accepted the set point: the LBX
+#: heads answer ``P=<mW>``, the 561 LCX answers ``OK`` (seen on the rig 2026-12-09).
+_ACCEPT_REPLIES = ("P=", "OK")
 
 
 @dataclass(frozen=True)
@@ -224,6 +242,8 @@ class _LaserRow:
         self.readback = QLabel("")
         self.readback.setToolTip("Power the laser reports")
         self.readback.setVisible(info.readback_prop is not None)
+        #: last monitored power read by the poller (None: nothing read yet)
+        self.last_reading: float | None = None
 
     def widgets(self) -> tuple[QWidget, ...]:
         return (self.name, self.emission, self.slider, self.spin, self.readback)
@@ -251,6 +271,10 @@ class LaserControlWidget(QWidget):
         self._syncing = False
         self._mda_running = False
         self._hint = ""
+        self._stable_polls = 0
+        self._poll_timer = QTimer(self)
+        self._poll_timer.setSingleShot(True)
+        self._poll_timer.timeout.connect(self._poll)
 
         self._grid = QGridLayout()
         self._status = QLabel()
@@ -352,6 +376,9 @@ class LaserControlWidget(QWidget):
         self._update_enabled()
         if lasers:
             self.refresh()
+            self._kick_polling()
+        else:
+            self._poll_timer.stop()
 
     def detect(self) -> None:
         """Load the combiner's installed lasers into the running core."""
@@ -432,21 +459,57 @@ class LaserControlWidget(QWidget):
             return
         self._mmc.setSerialPortCommand(info.port, f"p {value:.1f}", _SERIAL_TERM)
         reply = str(self._mmc.getSerialPortAnswer(info.port, _SERIAL_REPLY_TERM))
-        if not reply.strip().upper().startswith("P="):
+        if not reply.strip().upper().startswith(_ACCEPT_REPLIES):
             msg = f"laser replied {reply.strip()!r} to p {value:.1f}"
             raise RuntimeError(msg)
 
-    def _read_back(self, row: _LaserRow) -> None:
+    def _read_back(self, row: _LaserRow) -> float | None:
+        """Show the monitored power; return it (None when it cannot be read)."""
         info = row.info
         if info.readback_prop is None:
-            return
+            return None
         try:
             raw = float(self._mmc.getProperty(info.label, info.readback_prop))
         except Exception:
             row.readback.setText("")
-        else:
-            unit = " mW" if "(mW)" in info.readback_prop else ""
-            row.readback.setText(f"now {raw:.1f}{unit}")
+            row.last_reading = None
+            return None
+        unit = " mW" if "(mW)" in info.readback_prop else ""
+        row.readback.setText(f"now {raw:.1f}{unit}")
+        row.last_reading = raw
+        return raw
+
+    # --------------------------------------------------------------- polling
+
+    def _kick_polling(self) -> None:
+        """(Re)start fast polling: something just changed, watch it settle."""
+        self._stable_polls = 0
+        if not self._mda_running and self._rows:
+            self._poll_timer.start(POLL_FAST_MS)
+
+    def showEvent(self, event: Any) -> None:
+        super().showEvent(event)
+        self._kick_polling()  # a tab that was hidden has stale readbacks
+
+    def _poll(self) -> None:
+        """Re-read every laser's monitored power, then schedule the next poll."""
+        if self._mda_running or not self._rows:
+            return  # restarted by _on_mda_finished / rebuild
+        if not self.isVisible():
+            self._poll_timer.start(POLL_SLOW_MS)  # no serial traffic while hidden
+            return
+        moved = False
+        for row in self._rows.values():
+            previous = row.last_reading
+            value = self._read_back(row)
+            if value is None or previous is None:
+                continue
+            if abs(value - previous) > max(_STABLE_TOL_MW, 0.01 * abs(value)):
+                moved = True
+                row.readback.setText(f"{row.readback.text()} (settling)")
+        self._stable_polls = 0 if moved else self._stable_polls + 1
+        slow = self._stable_polls >= _STABLE_POLLS
+        self._poll_timer.start(POLL_SLOW_MS if slow else POLL_FAST_MS)
 
     @staticmethod
     def _emission_is_on(value: str) -> bool:
@@ -527,6 +590,7 @@ class LaserControlWidget(QWidget):
         else:
             self._status.setText(self._hint)
             self._read_back(row)
+            self._kick_polling()
 
     def _set_emission(self, label: str, on: bool) -> None:
         if self._syncing:
@@ -545,17 +609,20 @@ class LaserControlWidget(QWidget):
                 self._syncing = False
         else:
             self._status.setText(self._hint)
+            self._kick_polling()
 
     # ------------------------------------------------------------------- MDA
 
     def _on_mda_started(self, *_: object) -> None:
         self._mda_running = True
+        self._poll_timer.stop()
         self._update_enabled()
 
     def _on_mda_finished(self, *_: object) -> None:
         self._mda_running = False
         self._update_enabled()
         self.refresh()
+        self._kick_polling()
 
     def _disconnect(self) -> None:
         mmc = self._mmc

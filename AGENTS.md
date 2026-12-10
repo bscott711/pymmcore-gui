@@ -13,7 +13,7 @@ awareness, consider the lower-level library instead (the user's forks only). Rev
 - `src/pymmcore_gui/asi_z_stack/`: the OPM engine `ASISPIMEngine` (`engine.py`), Tiger and PLogic commands
   (`asi_controller.py`), the slice timing model (`spim_timing.py`), galvo scan and live offset, `common.py`
   (`HardwareConstants`), bench tools (`diagnostics.py` and others, run from the GUI console). The galvo slice slope is
-  the setting `Settings.galvo.slice_calibration` (value and provenance; nominal 100 um/deg until measured on the rig),
+  the setting `Settings.galvo.slice_calibration` (value and provenance; 100 um/deg, measured on the rig on 2026-12-09 and matching an earlier measurement),
   read through `slice_calibration.py` (`slice_slope_um_per_deg`, `effective_slope`) at each use, never a code constant.
 - Camera workers (also in `asi_z_stack/`): each camera lives in its own process (`camera_worker.py`), driven over pipes
   by `worker_pool.py` and owned by `camera_worker_service.py`; `camera_handoff.py` moves the cameras out of the main core.
@@ -38,7 +38,7 @@ awareness, consider the lower-level library instead (the user's forks only). Rev
   `--demo-config`, `--no-telemetry` and `--debug` need the subcommand spelled out: `uv run mmgui run --debug`. Settings:
   `uv run mmgui settings --edit|--reveal|--reset`.
 - The rig: desktop shortcut, `launch_gui.vbs` (hidden), `launch_gui.ps1`: `git pull --ff-only` of the checked-out branch,
-  activate `.venv`, `uv run python -m pymmcore_gui run --debug`; a nonzero exit shows a message box.
+  activate `.venv`, `uv run --extra plugins python -m pymmcore_gui run --debug` (the extra keeps peach-pit-plugin installed; a plain `uv sync` removes it until the next launch); a nonzero exit shows a message box.
 - Settings file: `%LOCALAPPDATA%\pymmcore-gui\pymmcore-gui\pmm_settings.json` (Linux `~/.local/share/pymmcore-gui/`),
   env `PMM_*` overrides. Rig logs: `<checkout>\update.log` (pull results), `<checkout>\logs\info-<stamp>.log` (stderr per
   launch, pruned at 30 days), and `pymmcore-gui.log` beside the per-pid pymmcore-plus and worker logs in
@@ -91,13 +91,13 @@ awareness, consider the lower-level library instead (the user's forks only). Rev
   `.venv\Lib\site-packages`, puts `<name>\src` first and calls `pytest.main` with the repo conftest; delete it after.
 - Never run tests or `uv run` in a production checkout of opym or bioimaging.
 
-## Deploy (rig facts as of 2026-11-07/08 records, not verified 2026-12-04)
+## Deploy (rig facts read 2026-12-09)
 
-- The rig plan (the desktop icon runs main with EPI from a dedicated `rig-deploy` branch, switch, rollback, checks): [docs/rig-deploy.md](docs/rig-deploy.md); nothing in it has been run on the rig yet.
-- A merged PR is not a deploy, and nothing reaches the rig until the user says so. The rig pulls the branch it has
-  checked out at every launch (`feat/piezo-camera-only` per those records, at `17d686d` on 2026-11-08), so whoever pushes
-  to that GitHub branch deploys at the next launch (RIG-01); local refs show it moved to `81d7789` after 2026-11-08. Never
-  push to the rig's branch, never tag, never pull or switch the rig's checkout without the user's word.
+- The desktop icon runs the checkout `C:\Users\opm\pymmcore-gui\pymmcore-gui`, which follows the branch `rig-deploy` since
+  2026-12-05 (main plus work the rig needs first, e.g. the Oxxius lasers). Plan, status, rollback: [docs/rig-deploy.md](docs/rig-deploy.md).
+- A merged PR is not a deploy, and nothing reaches the rig until the user says so. The launcher pulls `rig-deploy` at every
+  launch, so whoever pushes to it deploys at the next launch (RIG-01). Never push to `rig-deploy`, never tag, never pull or
+  switch the rig's checkout without the user's word.
 - Rollback: `git reset --hard <good>` on the rig is undone by the next launch's pull. What sticks is a revert pushed to
   the rig's GitHub branch, or on the rig `git switch --detach <tag>` (the pull then fails, is logged, and the pinned
   commit launches); siblings are rolled back by neither (RIG-02). Pull failures show only in `update.log` (RIG-03), and
@@ -141,8 +141,8 @@ module and its `main`.
 - `fix_preview.py` at the root must not be run (it reverts the #21 live-view fix, RIG-09).
 - Channel 2 is magenta everywhere, never red-green. Datasets under `/mmfs1` and `/mmfs2` are never deleted or rewritten.
 - EPI mode (`feat/epi-mode-toggle`, a950c72) is merged into main through `feat/epi-mode-integration` and lives in
-  `src/pymmcore_gui/epi/`. The rig still runs its own worktree until the user switches it. The EPI findings (ids EPI-) and
-  the rig switch steps follow in separate changes.
+  `src/pymmcore_gui/epi/`; the rig runs it from `rig-deploy` since 2026-12-05. The EPI findings (ids EPI-)
+  follow in a separate change.
 - Pixel size differs per mode: OPM (Kinetix) 0.136 um is a cfg preset (`Pixel_OPM_136nm`) bound to a Tiger pre-init value; EPI
   (Orca) 0.065 um is the setting `epi.camera.pixel_size_um`, read through `epi_pixel_size_um()`. The XY card's lead screw pitch
   (`31CCA X?` must read `XY:RAo`) lives on the controller; the app writes neither. See [docs/rig-hardware-settings.md](docs/rig-hardware-settings.md).

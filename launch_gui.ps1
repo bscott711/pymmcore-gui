@@ -76,9 +76,11 @@ if (-not (Test-Path $logDir)) {
     $infoLog = Join-Path $PSScriptRoot 'info.log'
 }
 
+# `--extra plugins` keeps the optional entry-point plugins (peach-pit-plugin) installed: `uv run` adds what is
+# missing but never removes, so a plain `uv sync` run by hand (which drops the extra) is repaired at the next launch.
 $uv = (Get-Command uv).Source
 $proc = Start-Process -FilePath $uv `
-    -ArgumentList @('run', 'python', '-m', 'pymmcore_gui', 'run', '--debug') `
+    -ArgumentList @('run', '--extra', 'plugins', 'python', '-m', 'pymmcore_gui', 'run', '--debug') `
     -WorkingDirectory $PSScriptRoot `
     -RedirectStandardError $infoLog `
     -NoNewWindow -Wait -PassThru

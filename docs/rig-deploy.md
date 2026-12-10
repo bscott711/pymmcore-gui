@@ -1,8 +1,22 @@
 # Rig deploy: the desktop icon runs main (EPI and OPM) from the `rig-deploy` branch
 
 Written 2026-12-05 from read-only checks of the rig PC (`EEP230-OPM`) and a test run on its Micro-Manager. A merged PR is not a
-deploy: nothing here has been executed on the rig. Every step is marked **not run** unless it says otherwise. The user's word
-("deploy") is needed for every step on the rig and for every push to `rig-deploy`.
+deploy. The user's word ("deploy") is needed for every step on the rig and for every push to `rig-deploy`.
+
+## Status (read from the rig on 2026-12-09)
+
+The switch below was done on 2026-12-05. The **not run** marks in the steps date from before it; they are kept as the plan.
+
+- The icon checkout `C:\Users\opm\pymmcore-gui\pymmcore-gui` moved from `feat/piezo-camera-only` to `rig-deploy` on 2026-12-05
+  09:36 rig time (reflog, at `4e41c94`); it tracks `refs/heads/rig-deploy`. The launcher's pulls since then: `4b10db6`
+  (2026-12-07), then `650d1d0`, `027a0ca`, `fd7f94c`, `cf78773` (2026-12-09).
+- `rig-deploy` is main plus the Oxxius laser commits (`feat/oxxius-laser-panel`), which are not on main yet. Every merge of main
+  into it is a deploy at the next launch.
+- The GUI runs from the icon checkout. Its `.venv` lists the `galvo-calibration` and `pixel-ruler` plugin entry points, and has
+  no `peach_pit_plugin` (synced without `--extra plugins`, as step 4 warns).
+- Still on the rig as rollback or development worktrees: `pymmcore-gui-tgled` (`feat/epi-mode-toggle`, `a950c72`, the rollback
+  until the user retires it), `pymmcore-gui-galvo`, `pymmcore-gui-laser`, `pymmcore-gui-park`.
+- The scheduled backfill last ran 2026-11-08, before the switch. It now runs in the `rig-deploy` checkout; not yet run there.
 
 ## Decision
 
@@ -36,7 +50,7 @@ deploy: nothing here has been executed on the rig. Every step is marked **not ru
 
 The fork has the branch `rig/opym-b9189d2` (tip `b927586`, an ancestor of main). Git cannot hold both `rig` and `rig/...`, so a
 branch named `rig` cannot be pushed while it exists. The user chose the name `rig-deploy` on 2026-12-05, and that old branch is
-left untouched. **not run.** The `rig-deploy` branch has not been created.
+left untouched. The `rig-deploy` branch was created at the first deploy on 2026-12-05.
 
 ## Deploy (the user says deploy a named commit of main)
 
