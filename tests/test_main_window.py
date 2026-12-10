@@ -12,6 +12,7 @@ import useq
 from pymmcore_gui import MicroManagerGUI
 from pymmcore_gui._app import MMQApplication
 from pymmcore_gui._notification_manager import NotificationManager
+from pymmcore_gui._qt.QtCore import QCoreApplication, QEvent
 from pymmcore_gui._qt.QtWidgets import QApplication, QDialog, QMessageBox
 from pymmcore_gui.actions import CoreAction, WidgetAction
 from pymmcore_gui.widgets._toolbars import ShuttersToolbar
@@ -25,6 +26,28 @@ if TYPE_CHECKING:
     from pymmcore_gui._settings import Settings
 
 pytestmark = pytest.mark.requires_mm
+
+
+@pytest.fixture(autouse=True)
+def _settle_windows_before_core_teardown(qtbot: QtBot) -> Iterator[None]:
+    """Deliver queued core signals, then delete leaked windows, before the core goes.
+
+    Several tests here build a second ``MicroManagerGUI`` that nothing closes. It is
+    a reference cycle, so it is deleted whenever the garbage collector gets to it. If
+    that falls between a queued ``systemConfigurationLoaded`` and its delivery, the
+    pymmcore widgets' ``DevicePropertyTable._rebuild_table`` runs on a deleted table
+    and pytest-qt reports "Exceptions caught in Qt event loop" as a teardown error
+    (Windows in 3 of 3 full runs, ubuntu once, 2026-12-10, different parametrizations).
+    Delivering first and collecting after makes the order the same every time.
+    """
+    yield
+    app = QApplication.instance()
+    assert app is not None
+    for _ in range(3):
+        app.processEvents()
+    gc.collect()
+    app.processEvents()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
 @pytest.fixture
