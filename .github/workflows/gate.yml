@@ -28,8 +28,8 @@ jobs:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 50
-    # Windows is advisory until its 16 Windows-only failures are fixed (user decision
-    # 2026-12-09): it runs and reports, but a red Windows job does not fail the run.
+    # Windows is advisory until it has been green twice (user decision 2026-12-09); the 16
+    # Windows-only failures were fixed in ci/windows-fixes, then `advisory` goes to false.
     continue-on-error: ${{ matrix.advisory }}
     strategy:
       fail-fast: false
@@ -37,12 +37,22 @@ jobs:
         include:
           - os: ubuntu-latest
             pytest_args: ""
+            gpu_pass: false
             advisory: false
-          # tests/test_main_window.py builds the full window with pygfx previews; on the
-          # Windows runner the process dies there with an access violation (wgpu,
-          # 2026-12-09), the TEST-05 family. It runs on ubuntu.
+          # The Windows runner has a software wgpu device (WARP), so the `requires_gpu`
+          # tests (pygfx canvases) run there, and they poison the rest of the session:
+          # the QRenderWidget canvases outlive their widgets ("Present finish error:
+          # wrapped C/C++ object of type QRenderWidget has been deleted"), after which
+          # later timer-driven tests time out (11 of the first 16 failures) and wgpu
+          # finally dies with an access violation (the former test_main_window ignore,
+          # TEST-05). Measured 2026-12-10 on the runner: without the `requires_gpu`
+          # tests the whole suite passes (1850), the `requires_gpu` tests pass alone
+          # (48) and so does test_main_window alone. So the two groups run in separate
+          # processes. On ubuntu the `requires_gpu` tests are skipped (no wgpu device)
+          # and one run covers everything.
           - os: windows-latest
-            pytest_args: --ignore=tests/test_main_window.py
+            pytest_args: -m "not requires_gpu"
+            gpu_pass: true
             advisory: true
     env:
       UV_FROZEN: 1
@@ -123,4 +133,12 @@ jobs:
 
       - name: Test
         working-directory: pymmcore-gui
+        shell: bash
         run: uv run pytest -v --color=yes -ra --tb=short --durations=15 ${{ matrix.pytest_args }}
+
+      # a failure above must not hide this group
+      - name: Test (requires_gpu, own process)
+        if: ${{ !cancelled() && matrix.gpu_pass }}
+        working-directory: pymmcore-gui
+        shell: bash
+        run: uv run pytest -v --color=yes -ra --tb=short --durations=15 -m requires_gpu
