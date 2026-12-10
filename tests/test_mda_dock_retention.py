@@ -128,6 +128,22 @@ if TYPE_CHECKING:
     MakeRig = Callable[..., _Rig]
 
 
+def settle_until(rig: _Rig, done: Callable[[], bool], rounds: int = 60) -> None:
+    """Settle until *done()* holds, for at most *rounds* settles (then return anyway).
+
+    The last owners of a store (deferred deletes, ndv's coalesced timers and its
+    asynchronous data responses, which finish on a worker thread and are delivered
+    through the main thread's event queue) let go a few event-loop turns after the
+    close. A single fixed settle is enough on a fast machine; on the Windows CI
+    runner it often was not (about half the runs, 2026-12-10). The caller still
+    asserts afterwards, so a store that is really pinned still fails.
+    """
+    for _ in range(rounds):
+        if done():
+            return
+        rig.settle()
+
+
 def live_stores() -> int:
     # ndv's MainThreadInvoker keeps the last callable it was given in
     # ``_current_callable`` (a closure over the viewer and its data response) for as
@@ -205,6 +221,7 @@ def test_closing_a_dock_frees_its_store_and_lock_state(make_rig: MakeRig) -> Non
     assert not rig.mgr._locked_axes
     assert not rig.mgr._lock_listeners
     assert "Camera-1" not in rig.mgr._mda_camera_viewers
+    settle_until(rig, lambda: live_stores() - base == len(LABELS) - 1)
     assert live_stores() - base == len(LABELS) - 1
     assert len(rig.mda_docks()) == len(LABELS) - 1
 
@@ -255,6 +272,9 @@ def test_closing_current_runs_tab_mid_acquisition(
     rig.run()
     rig.run()
     assert not errors
+    settle_until(
+        rig, lambda: closed_store() is None and live_stores() - base <= len(LABELS)
+    )
     gc.collect()
     assert closed_store() is None
     assert live_stores() - base <= len(LABELS)
