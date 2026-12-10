@@ -8,6 +8,8 @@ real CDockManager), so no Micro-Manager and no ``mmcore`` fixture is needed.
 from __future__ import annotations
 
 import gc
+import pathlib
+import sys
 import time
 import types
 import weakref
@@ -28,8 +30,8 @@ from pymmcore_gui._qt.QtAds import CDockManager, CDockWidget
 from pymmcore_gui._qt.QtCore import QCoreApplication, QEvent
 from pymmcore_gui._qt.QtWidgets import QApplication, QMainWindow, QWidget
 from pymmcore_gui._settings import SettingsV1, WindowSettingsV1
-import sys, pathlib
-sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / 'tmp_probe'))
+
+sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / "tmp_probe"))
 from pins import dump_pins
 
 if TYPE_CHECKING:
