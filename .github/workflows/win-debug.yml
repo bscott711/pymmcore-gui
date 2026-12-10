@@ -80,6 +80,6 @@ jobs:
           set +e
           export PINS_OUT="$PWD/pins.log"
           for i in 1; do
-            uv run pytest -q -p no:cacheprovider --tb=line tests/test_mda_dock_retention.py 2>&1 | grep -a " passed\| failed" | head -3 || true
+            uv run pytest -q -p no:cacheprovider --tb=short --durations=4 tests/test_mda_dock_retention.py 2>&1 | grep -av DEBUG | tail -60 || true
           done
           echo "== pins.log"; head -300 pins.log || true
