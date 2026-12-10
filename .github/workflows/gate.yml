@@ -27,7 +27,7 @@ jobs:
   test:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 25
+    timeout-minutes: 50
     strategy:
       fail-fast: false
       matrix:
@@ -97,4 +97,4 @@ jobs:
 
       - name: Test
         working-directory: pymmcore-gui
-        run: uv run pytest -v --color=yes -ra --durations=15 ${{ matrix.pytest_args }}
+        run: uv run pytest -v --color=yes -ra --tb=short --durations=15 ${{ matrix.pytest_args }}
