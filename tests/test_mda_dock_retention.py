@@ -44,6 +44,23 @@ def _widget() -> Any:
     return QWidget()
 
 
+def flush_ndv_pool() -> None:
+    """Wait until ndv's data-request thread pool has finished everything queued.
+
+    A closed viewer's last request may still be running on the pool when we count
+    (it holds the viewer, hence its store). Two sentinels that wait for each other
+    can only both start once each worker has finished its earlier task.
+    """
+    import threading
+    from concurrent.futures import wait
+
+    from ndv.views.bases._app import _thread_pool_executor
+
+    barrier = threading.Barrier(2, timeout=10)
+    pool = _thread_pool_executor()
+    wait([pool.submit(barrier.wait) for _ in range(2)], timeout=15)
+
+
 class _Rig:
     def __init__(self, qapp: QApplication, keep_runs: int) -> None:
         self.app = qapp
@@ -77,6 +94,7 @@ class _Rig:
         return cast("CDockManager", self.host.dock_manager)
 
     def settle(self) -> None:
+        flush_ndv_pool()
         # let the manager's coalesced 10 ms singleShot viewer updates fire
         end = time.monotonic() + 0.05
         while time.monotonic() < end:

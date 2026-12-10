@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: [a1, a2, a3, a4, b1, b2, b3, b4]
+        job: [a1, a2, a3, a4, a5, a6, a7, a8, a9, a10]
     env:
       UV_FROZEN: 1
       UV_NO_SYNC: 1
@@ -82,5 +82,5 @@ jobs:
           MW='tests/test_main_window.py -k "not test_main_window or property_browser"'
           case "${{ matrix.job }}" in
           a*) uv run pytest -q -p no:cacheprovider --tb=short tests/test_mda_dock_retention.py 2>&1 | grep -a " passed\| failed\|^FAILED\|ERROR  \|^E  \|Error" | cut -c1-300 | head -40 ;;
-          b*) uv run pytest -q -p no:cacheprovider -p no:logging --tb=short tests/test_mda_dock_retention.py 2>&1 | grep -a " passed\| failed\|^FAILED" | cut -c1-300 | head -10 ;;
+          zz*) uv run pytest -q -p no:cacheprovider -p no:logging --tb=short tests/test_mda_dock_retention.py 2>&1 | grep -a " passed\| failed\|^FAILED" | cut -c1-300 | head -10 ;;
           esac
