@@ -159,31 +159,24 @@ def test_all_off_without_a_strobe_sends_nothing_to_the_tiger(qtbot: QtBot) -> No
     assert core.tiger.commands == []
 
 
-def test_the_wiring_selector_defaults_to_direct_and_sets_the_steps(
-    qtbot: QtBot,
-) -> None:
+def test_the_panel_has_no_wiring_choice_and_uses_direct_steps(qtbot: QtBot) -> None:
     w = _widget(_core(), qtbot)
     s = SettingsV1.instance().epi.strobe
-    assert w.strobe_wiring.currentData() == "direct" and s.wiring == "direct"
+    assert not hasattr(w, "strobe_wiring")
+    assert s.wiring == "direct"
     assert w.strobe_width.singleStep() == 0.1 and w.strobe_width.minimum() == 0.01
     w.strobe_width.setValue(1.37)
-    assert s.width_ms == 1.37  # direct keeps 0.01 ms
-    w.strobe_wiring.setCurrentIndex(w.strobe_wiring.findData("plogic"))
-    assert str(s.wiring) == "plogic"
-    assert w.strobe_width.singleStep() == 0.25 and w.strobe_width.minimum() == 0.25
-    assert s.width_ms == 1.25  # re-rounded to a tick on the switch
-    # negative control: switching back restores the finer step
-    w.strobe_wiring.setCurrentIndex(w.strobe_wiring.findData("direct"))
-    assert s.wiring == "direct" and w.strobe_width.singleStep() == 0.1
+    assert s.width_ms == 1.37  # direct keeps 0.01 ms, no PLogic tick rounding
 
 
-def test_a_saved_plogic_wiring_is_shown_and_the_readout_follows_the_step(
-    qtbot: QtBot,
-) -> None:
-    _enable(wiring="plogic", auto_delay=True)
+def test_a_saved_plogic_wiring_is_switched_to_direct(qtbot: QtBot) -> None:
+    _enable(wiring="plogic", width_ms=1.25, auto_delay=False, delay_ms=0.5)
+    s = SettingsV1.instance().epi.strobe
+    assert s.wiring == "plogic"  # negative control: the saved value really is PLogic
     w = _widget(_core(), qtbot)
-    assert w.strobe_wiring.currentData() == "plogic"
-    assert w.strobe_width.singleStep() == 0.25
-    direct = _widget(_core(), qtbot)
-    direct.strobe_wiring.setCurrentIndex(direct.strobe_wiring.findData("direct"))
-    assert direct.strobe_width.singleStep() == 0.1
+    assert s.wiring == "direct"
+    assert (s.width_ms, s.delay_ms) == (1.25, 0.5)  # times survive the switch
+    assert w.strobe_width.singleStep() == 0.1 and w.strobe_width.minimum() == 0.01
+    # an edit keeps it direct
+    w.strobe_width.setValue(1.37)
+    assert s.wiring == "direct" and s.width_ms == 1.37
