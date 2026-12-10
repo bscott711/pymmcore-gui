@@ -206,6 +206,9 @@ def test_emptied_central_area_gives_its_space_to_remaining_previews(
     assert gui._camera_preview_areas["Camera-1"] is central_area
     # a viewer is open, so the placeholder is hidden behind it
     qtbot.waitUntil(gui._central.isClosed)
+    # the first preview, now alone in the central area, keeps its tab, so it
+    # can still be closed (the area hides its title bar for a single dock)
+    assert central_area.titleBar().isVisible()
 
     docks["Camera-1"].toggleView(False)
     docks["Camera-2"].toggleView(False)
@@ -217,12 +220,14 @@ def test_emptied_central_area_gives_its_space_to_remaining_previews(
     docks["Camera-1"].toggleView(True)
     qtbot.waitUntil(central_area.isVisible)
     assert gui._central.isClosed()
+    assert central_area.titleBar().isVisible()
 
-    # with no viewer left, the placeholder is shown again
+    # with no viewer left, the placeholder is shown again, without a title bar
     docks["Camera-1"].toggleView(False)
     docks["Orca"].toggleView(False)
     qtbot.waitUntil(lambda: not gui._central.isClosed())
     assert central_area.isVisible()
+    assert not central_area.titleBar().isVisible()
 
 
 def test_ensure_camera_previews_noop_without_camera(
