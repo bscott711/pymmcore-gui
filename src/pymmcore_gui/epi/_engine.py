@@ -49,6 +49,7 @@ from pymmcore_gui.epi._strobe import (
     StrobeUnavailable,
     prepare_session,
     report_strobe_not_restored,
+    strobe_enabled,
 )
 from pymmcore_gui.epi._tiger_guard import (
     CRISP_Z_LABEL,
@@ -348,17 +349,18 @@ class EpiMDAEngine(MDAEngine):
         first_exposure = next(
             (ch.exposure for ch in sequence.channels if ch.exposure), None
         )
-        try:
-            # Settings are frozen here, like the LED map. Reads only; the hardware
-            # is programmed at the first event (after the pool is claimed).
-            self._strobe = prepare_session(
-                mmc,
-                channel=first.channel if first else 0,
-                exposure_ms=first_exposure or svc.last_known_exposure_ms,
-                orca=svc,
-            )
-        except StrobeUnavailable as exc:
-            raise EpiSequenceRefused(str(exc)) from exc
+        if strobe_enabled():
+            try:
+                # Settings are frozen here, like the LED map. Reads only; the
+                # hardware is programmed at the first event (after the claim).
+                self._strobe = prepare_session(
+                    mmc,
+                    channel=first.channel if first else 0,
+                    exposure_ms=first_exposure or svc.last_known_exposure_ms,
+                    orca=svc,
+                )
+            except StrobeUnavailable as exc:
+                raise EpiSequenceRefused(str(exc)) from exc
 
         # D13: an unlocked CRISP Z is one warning, never a refusal.
         crisp_state = self._read_crisp_state()

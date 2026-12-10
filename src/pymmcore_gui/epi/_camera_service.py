@@ -61,6 +61,7 @@ from pymmcore_gui.epi._strobe import (
     StrobeUnavailable,
     prepare_session,
     restore_active,
+    strobe_enabled,
 )
 from pymmcore_gui.epi._tiger_guard import EPI_CHANNEL_GROUP
 
@@ -540,6 +541,8 @@ def _begin_strobe(
     EpiModeRefusal
         The strobe is on but cannot run (nothing is lit, nothing is left set).
     """
+    if not strobe_enabled():
+        return None  # off: nothing below runs, and the service is not asked anything
     try:
         session = prepare_session(
             mmc,
