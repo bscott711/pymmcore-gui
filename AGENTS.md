@@ -38,7 +38,7 @@ awareness, consider the lower-level library instead (the user's forks only). Rev
   `--demo-config`, `--no-telemetry` and `--debug` need the subcommand spelled out: `uv run mmgui run --debug`. Settings:
   `uv run mmgui settings --edit|--reveal|--reset`.
 - The rig: desktop shortcut, `launch_gui.vbs` (hidden), `launch_gui.ps1`: `git pull --ff-only` of the checked-out branch,
-  activate `.venv`, `uv run python -m pymmcore_gui run --debug`; a nonzero exit shows a message box.
+  activate `.venv`, `uv run --extra plugins python -m pymmcore_gui run --debug` (the extra keeps peach-pit-plugin installed; a plain `uv sync` removes it until the next launch); a nonzero exit shows a message box.
 - Settings file: `%LOCALAPPDATA%\pymmcore-gui\pymmcore-gui\pmm_settings.json` (Linux `~/.local/share/pymmcore-gui/`),
   env `PMM_*` overrides. Rig logs: `<checkout>\update.log` (pull results), `<checkout>\logs\info-<stamp>.log` (stderr per
   launch, pruned at 30 days), and `pymmcore-gui.log` beside the per-pid pymmcore-plus and worker logs in
