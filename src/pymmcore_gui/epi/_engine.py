@@ -27,9 +27,21 @@ from useq import AcquireImage
 
 from pymmcore_gui._settings import SettingsV1
 from pymmcore_gui.asi_z_stack.camera_worker_service import CameraWorkerServiceState
-from pymmcore_gui.epi._camera_service import NOT_CONFIGURED, get_epi_service
+from pymmcore_gui.asi_z_stack.worker_pool import CameraWorkersDeadError
+from pymmcore_gui.epi._camera_service import (
+    NOT_CONFIGURED,
+    get_epi_service,
+    not_ready_message,
+    stall_timeout_s,
+)
 from pymmcore_gui.epi._led import all_leds_off as _all_leds_off
-from pymmcore_gui.epi._led import apply_led, channel_for_preset, resolve_led_channels
+from pymmcore_gui.epi._led import (
+    apply_led,
+    channel_for_preset,
+    close_led,
+    report_led_not_closed,
+    resolve_led_channels,
+)
 from pymmcore_gui.epi._mode import ScopeMode, current_mode
 from pymmcore_gui.epi._pixel_size import epi_pixel_size_um
 from pymmcore_gui.epi._tiger_guard import (
@@ -95,7 +107,13 @@ def _service_problem() -> str | None:
         return "The Orca camera service is not running: switch to EPI mode first."
     state = svc.state
     if state not in (CameraWorkerServiceState.IDLE, CameraWorkerServiceState.LIVE):
-        return f"The Orca camera is not ready (state={state.name}); try again shortly."
+        return not_ready_message(state)
+    # A dead worker is never respawned: say so here, as a refusal the widget shows,
+    # not later as an exception in the run thread.
+    try:
+        svc.check_workers_alive()
+    except CameraWorkersDeadError as exc:
+        return str(exc)
     return None
 
 
@@ -229,6 +247,21 @@ class EpiMDAEngine(MDAEngine):
         self._pixel_size_um = 0.0
         self._event_exposure_ms: float | None = None
         self._crisp_state: str | None = None
+        #: LEDs whose close failed during this run (one notice each, not per event).
+        self._led_close_reported: set[str] = set()
+        #: The longest exposure of this run, for the close-time join budget.
+        self._max_exposure_ms = 0.0
+
+    def cancel_wait_extra_s(self) -> float:
+        """Seconds an event can wait beyond the OPM stall guard: the exposure.
+
+        ``shutdown_mmcore`` adds this to the MDA join budget, which is built from
+        the OPM constants (the stall guard here is ``5 s + exposure``).
+        """
+        svc = self._svc or get_epi_service()
+        last = getattr(svc, "last_known_exposure_ms", 0.0)
+        last = last if isinstance(last, int | float) else 0.0
+        return max(self._max_exposure_ms, last) / 1000.0
 
     # ------------------------------------------------------------ CRISP (read only)
 
@@ -294,6 +327,10 @@ class EpiMDAEngine(MDAEngine):
         self._svc = svc
         self._pool = None
         self._event_exposure_ms = None
+        self._led_close_reported = set()
+        self._max_exposure_ms = max(
+            (ch.exposure or 0.0 for ch in sequence.channels), default=0.0
+        )
 
         # D13: an unlocked CRISP Z is one warning, never a refusal.
         crisp_state = self._read_crisp_state()
@@ -329,7 +366,9 @@ class EpiMDAEngine(MDAEngine):
             super().teardown_sequence(sequence)
         finally:
             try:
-                _all_leds_off(self.mmcore, self._card_address)
+                _all_leds_off(
+                    self.mmcore, self._card_address, report="end of the EPI run"
+                )
             finally:
                 svc, self._svc, self._pool = self._svc, None, None
                 if svc is not None:
@@ -379,10 +418,15 @@ class EpiMDAEngine(MDAEngine):
         return svc, self._pool
 
     def _close_led(self, label: str) -> None:
-        try:
-            self.mmcore.setShutterOpen(label, False)
-        except Exception:
-            logger.exception("Could not close LED %s", label)
+        """Close *label* (one retry). A failure is a sticky notice, once per LED.
+
+        The run goes on: stopping it is the user's choice, not the engine's.
+        """
+        if close_led(self.mmcore, label):
+            return
+        if label not in self._led_close_reported:
+            self._led_close_reported.add(label)
+            report_led_not_closed([label], "EPI run, the LED may stay lit")
 
     def exec_event(
         self, event: MDAEvent
@@ -416,7 +460,7 @@ class EpiMDAEngine(MDAEngine):
                 external_trigger=False,
                 exposure_ms=exposure_ms,
             )
-            for item in pool.iter_frames(stall_timeout_s=5.0 + exposure_ms / 1000.0):
+            for item in pool.iter_frames(stall_timeout_s=stall_timeout_s(exposure_ms)):
                 frame = item
                 break
         finally:
