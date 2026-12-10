@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: [s1, s2, s3, s4, pins]
+        job: [m1, m2, m3, m4, m5]
     env:
       UV_FROZEN: 1
       UV_NO_SYNC: 1
@@ -77,15 +77,8 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
-          K='-k "not test_main_window or property_browser"'
-          run() { uv run pytest -q -p no:cacheprovider --tb=line -m "not requires_gpu" "$@" 2>&1 | grep -a "passed\|failed\|ERROR at\|TEARDOWN" | head -8; }
-          case "${{ matrix.job }}" in
-          s1) echo "== a-c"; run $(ls tests/test_[a-c]*.py) tests/test_main_window.py -k "not test_main_window or property_browser" ;;
-          s2) echo "== d-f"; run $(ls tests/test_[d-f]*.py) tests/test_main_window.py -k "not test_main_window or property_browser" ;;
-          s3) echo "== g-i"; run $(ls tests/test_[g-i]*.py) tests/test_main_window.py -k "not test_main_window or property_browser" ;;
-          s4) echo "== j-l"; run $(ls tests/test_[j-l]*.py) tests/test_main_window.py -k "not test_main_window or property_browser" ;;
-          pins)
-            export PINS_OUT="$PWD/pins.log"
-            run $(ls tests/test_[a-l]*.py) tests/test_main_window.py tests/test_mda_dock_retention.py
-            echo "== pins.log"; head -200 pins.log || true ;;
-          esac
+          export PINS_OUT="$PWD/pins.log"
+          for i in 1 2 3 4 5 6 7 8 9 10; do
+            uv run pytest -q -p no:cacheprovider --tb=line tests/test_mda_dock_retention.py 2>&1 | grep -a " passed\| failed" | head -3
+          done
+          echo "== pins.log"; head -300 pins.log || true
