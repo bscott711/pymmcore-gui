@@ -26,7 +26,7 @@ from pymmcore_gui._main_window import MicroManagerGUI
 from pymmcore_gui._mda_dock_retention import MdaDockRetention
 from pymmcore_gui._numpy_display_store import NumpyDisplayStore
 from pymmcore_gui._qt.QtAds import CDockManager, CDockWidget
-from pymmcore_gui._qt.QtCore import QCoreApplication, QEvent
+from pymmcore_gui._qt.QtCore import QCoreApplication, QEvent, QTimer
 from pymmcore_gui._qt.QtWidgets import QApplication, QMainWindow, QWidget
 from pymmcore_gui._settings import SettingsV1, WindowSettingsV1
 
@@ -65,9 +65,18 @@ class _Rig:
             lambda: self.keep_runs,
         )
         h._mda_dock_retention = self.retention
-        h._on_mda_viewer_created = types.MethodType(
-            MicroManagerGUI._on_mda_viewer_created, h
-        )
+        # the central-placeholder bookkeeping each new viewer dock joins
+        h._viewer_docks = weakref.WeakSet()
+        h._placeholder_sync = QTimer(h)
+        h._placeholder_sync.setSingleShot(True)
+        for name in (
+            "_on_mda_viewer_created",
+            "_track_viewer_dock",
+            "_schedule_placeholder_sync",
+            "_sync_viewer_placeholder",
+        ):
+            setattr(h, name, types.MethodType(getattr(MicroManagerGUI, name), h))
+        h._placeholder_sync.timeout.connect(h._sync_viewer_placeholder)
         self.mgr.mdaViewerCreated.connect(h._on_mda_viewer_created)
         h.resize(900, 600)
         h.show()

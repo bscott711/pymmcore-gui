@@ -465,6 +465,17 @@ class MicroManagerGUI(QMainWindow):
         self._central.setWidget(blank)
         self._central_dock_area = self.dock_manager.setCentralWidget(self._central)
 
+        # Image viewer docks (camera previews and MDA viewers). While any is
+        # open, the blank "Viewers" placeholder above is hidden, so a central
+        # area emptied by closing its previews (e.g. the Kinetix ones in EPI
+        # mode) collapses and the remaining viewers fill the window instead
+        # of sharing it with the gradient. See _sync_viewer_placeholder.
+        self._viewer_docks: weakref.WeakSet[CDockWidget] = weakref.WeakSet()
+        self._placeholder_sync = QTimer(self)
+        self._placeholder_sync.setSingleShot(True)
+        self._placeholder_sync.setInterval(0)
+        self._placeholder_sync.timeout.connect(self._sync_viewer_placeholder)
+
         # Per-camera preview dock AREAS (not just widgets), keyed by physical
         # camera label -- populated in _on_previewer_created, consulted in
         # _on_mda_viewer_created so each camera's MDA tab joins that camera's
@@ -956,6 +967,9 @@ class MicroManagerGUI(QMainWindow):
                 self.get_action(key).setChecked(True)
             if wdg := self.dock_manager.centralWidget():
                 self._central_dock_area = wdg.dockAreaWidget()
+            # the saved state may have the placeholder hidden; no viewer is
+            # open yet, so show it again until one is
+            self._placeholder_sync.start()
 
         if show:
             self.show()
@@ -1105,6 +1119,7 @@ class MicroManagerGUI(QMainWindow):
         if not placed:
             self.dock_manager.addDockWidgetTabToArea(dw, self._central_dock_area)
         self._mda_dock_retention.register(dw, ndv_viewer, serial, camera_label)
+        self._track_viewer_dock(dw)
 
     def _on_previewer_created(
         self, dock_widget: CDockWidget, camera_label: str = ""
@@ -1122,6 +1137,43 @@ class MicroManagerGUI(QMainWindow):
             )
         if area is not None and camera_label:
             self._camera_preview_areas[camera_label] = area
+        self._track_viewer_dock(dock_widget)
+
+    def _track_viewer_dock(self, dock_widget: CDockWidget) -> None:
+        """Re-check the placeholder whenever this viewer dock opens or closes."""
+        self._viewer_docks.add(dock_widget)
+        dock_widget.viewToggled.connect(self._schedule_placeholder_sync)
+        # old MDA docks are deleted by the retention helper without a toggle
+        dock_widget.destroyed.connect(self._schedule_placeholder_sync)
+        self._schedule_placeholder_sync()
+
+    def _schedule_placeholder_sync(self, *_args: Any) -> None:
+        # coalesced, after the dock manager has finished the current change
+        with suppress(RuntimeError):  # the window itself is being deleted
+            self._placeholder_sync.start()
+
+    def _sync_viewer_placeholder(self) -> None:
+        """Show the blank central placeholder only while no image viewer is open.
+
+        The placeholder lives in the central dock area, which also holds the
+        first camera's preview. If the placeholder stayed visible after that
+        preview closed, the emptied central area would keep its share of the
+        window beside the remaining viewers (e.g. half the width beside the
+        Orca after closing the Kinetix previews). Hiding it lets the dock
+        manager hide the empty area and give its space to its neighbors;
+        reopening the preview, or a new MDA tab, shows the area again.
+        """
+        any_open = False
+        for dw in list(self._viewer_docks):
+            try:
+                if not dw.isClosed() and not dw.isFloating() and not dw.isAutoHide():
+                    any_open = True
+                    break
+            except RuntimeError:  # C++ object already deleted
+                self._viewer_docks.discard(dw)
+        with suppress(RuntimeError):  # window already being torn down
+            if self._central.isClosed() != any_open:
+                self._central.toggleView(not any_open)
 
     def post_startup_notice(
         self, message: str, severity: Literal["warning", "error"] = "warning"
