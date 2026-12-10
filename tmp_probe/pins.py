@@ -4,8 +4,8 @@ import types
 
 
 def _p(msg):
-    with open(os.environ.get('PINS_OUT', 'pins.log'), 'a') as f:
-        f.write(msg + '\n')
+    with open(os.environ.get("PINS_OUT", "pins.log"), "a") as f:
+        f.write(msg + "\n")
 
 
 def _short(o):
@@ -13,7 +13,8 @@ def _short(o):
         r = repr(o)
     except Exception:
         r = "<repr failed>"
-    return f"{type(o).__module__}.{type(o).__qualname__} {r[:110]!r}"
+    return f"{type(o).__module__}.{type(o).__qualname__} {r[:90]!r}"
+
 
 def dump_pins(cls, label=""):
     gc.collect()
@@ -22,21 +23,27 @@ def dump_pins(cls, label=""):
     for i, s in enumerate(stores):
         _p(f"##PINS store {i}: id={id(s):x}")
         seen = {id(s), id(stores)}
-        frontier = [(s, [])]
-        for depth in range(9):
-            nxt = []
-            for obj, path in frontier:
+        objs = [s]
+        paths = [[]]
+        for depth in range(10):
+            n_objs, n_paths = [], []
+            mine = {id(objs), id(paths), id(n_objs), id(n_paths), id(seen)}
+            for obj, path in zip(objs, paths):
                 for r in gc.get_referrers(obj):
-                    if id(r) in seen or r is frontier or r is nxt or isinstance(r, types.FrameType):
-                        continue
-                    if r is stores or r is seen:
+                    if id(r) in seen or id(r) in mine or isinstance(r, types.FrameType):
                         continue
                     seen.add(id(r))
-                    p = [*path, _short(r)]
-                    nxt.append((r, p))
-            if not nxt:
+                    n_objs.append(r)
+                    n_paths.append(path + [_short(r)])
+            if not n_objs:
                 break
-            # print only a few distinct chains at this depth, prefer interesting ones
-            for obj, p in nxt[:6]:
-                _p(f"##PINS   d{depth+1}: " + "  <-  ".join(p[-3:]))
-            frontier = [(o, p) for o, p in nxt if not isinstance(o, types.ModuleType)][:25]
+            for r, p in list(zip(n_objs, n_paths))[:8]:
+                _p(f"##PINS   d{depth + 1}: " + "  <-  ".join(p[-2:]))
+            keep = [
+                (o, p)
+                for o, p in zip(n_objs, n_paths)
+                if not isinstance(o, (types.ModuleType, type))
+            ][:30]
+            objs = [o for o, _ in keep]
+            paths = [p for _, p in keep]
+            del keep
