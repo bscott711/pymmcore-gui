@@ -8,9 +8,11 @@ trap), ``configure_plogic_*``, ``set_plogic_evaluation_clock`` or
 ``setConfig("Lasers", ...)``. Everything else is a read, logged.
 
 The one PLogic exception is the stroboscopic illumination (``_strobe``, off unless
-``settings.epi.strobe.enabled``): it programs only cells 6 and 7 and the BNC2
-(input) / BNC4 (output) addresses, with its own commands (never the OPM helpers),
-and :func:`exit_epi` undoes it. OPM's cells 9-12 and BNCs 1, 3, 5-8 stay untouched.
+``settings.epi.strobe.enabled``) with ``wiring="plogic"``: it programs only cells 6
+and 7 and the BNC2 (input) / BNC4 (output) addresses, with its own commands (never
+the OPM helpers), and :func:`exit_epi` undoes it. With the default direct wiring
+(Orca TIMING 1 straight to the TGLED's TTL IN) the strobe sends no PLogic command at
+all. OPM's cells 9-12 and BNCs 1, 3, 5-8 stay untouched either way.
 """
 
 from __future__ import annotations

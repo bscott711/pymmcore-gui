@@ -23,6 +23,7 @@ from typing import TYPE_CHECKING, Any
 from pymmcore_gui._qt.QtCore import Qt, QTimer
 from pymmcore_gui._qt.QtWidgets import (
     QCheckBox,
+    QComboBox,
     QDoubleSpinBox,
     QGridLayout,
     QGroupBox,
@@ -34,7 +35,7 @@ from pymmcore_gui._qt.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from pymmcore_gui._settings import STROBE_TICK_MS, SettingsV1, _round_to_tick
+from pymmcore_gui._settings import SettingsV1, round_strobe_ms
 from pymmcore_gui.epi._led import (
     DEFAULT_CARD_ADDRESS,
     all_leds_off,
@@ -46,12 +47,20 @@ from pymmcore_gui.epi._strobe import (
     StrobeUnavailable,
     active_session,
     centred_delay_ms,
+    edge_pulse_ms,
+    frame_warning,
     read_orca_timing,
     read_tgled_firmware,
+    step_ms,
     ttl_plan,
     window_ms,
     window_warning,
 )
+
+#: Spin box step per wiring (arrow keys): one PLogic tick, or 0.1 ms for direct
+#: wiring (the Orca takes any value; times are rounded to 0.01 ms).
+_STEP_PLOGIC_MS = 0.25
+_STEP_DIRECT_MS = 0.1
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -162,19 +171,26 @@ class LedControlWidget(QWidget):
         self.strobe_enable = QCheckBox("Strobe")
         self.strobe_enable.setToolTip(
             "Snap, Live and MDA light the LED with a short pulse timed by the Orca "
-            "and the PLogic instead of keeping it on. Needs the strobe cabling."
+            "(direct wiring) or by the Orca and the PLogic instead of keeping it on. "
+            "Needs the strobe cabling."
+        )
+        self.strobe_wiring = QComboBox()
+        self.strobe_wiring.addItem("Direct (Orca TIMING 1 to TGLED TTL IN)", "direct")
+        self.strobe_wiring.addItem(
+            "PLogic (Orca to PLogic BNC2, BNC4 to TTL IN)", "plogic"
+        )
+        self.strobe_wiring.setToolTip(
+            "Direct: the Orca's output times the pulse, no PLogic is touched. "
+            "PLogic: needs two free PLogic BNCs (2 and 4)."
         )
         self.strobe_width = QDoubleSpinBox()
-        self.strobe_width.setRange(STROBE_TICK_MS, 1000.0)
         self.strobe_width.setDecimals(2)
-        self.strobe_width.setSingleStep(STROBE_TICK_MS)
         self.strobe_width.setSuffix(" ms")
         self.strobe_width.setKeyboardTracking(False)
         self.strobe_auto = QCheckBox("Centre in the all-rows window")
         self.strobe_delay = QDoubleSpinBox()
         self.strobe_delay.setRange(0.0, 1000.0)
         self.strobe_delay.setDecimals(2)
-        self.strobe_delay.setSingleStep(STROBE_TICK_MS)
         self.strobe_delay.setSuffix(" ms")
         self.strobe_delay.setKeyboardTracking(False)
         self.strobe_info = QLabel()
@@ -185,14 +201,20 @@ class LedControlWidget(QWidget):
 
         grid = QGridLayout(box)
         grid.addWidget(self.strobe_enable, 0, 0, 1, 2)
-        grid.addWidget(QLabel("Width"), 1, 0)
-        grid.addWidget(self.strobe_width, 1, 1)
-        grid.addWidget(self.strobe_auto, 2, 0, 1, 2)
-        grid.addWidget(QLabel("Delay"), 3, 0)
-        grid.addWidget(self.strobe_delay, 3, 1)
-        grid.addWidget(self.strobe_info, 4, 0, 1, 2)
+        grid.addWidget(QLabel("Wiring"), 1, 0)
+        grid.addWidget(self.strobe_wiring, 1, 1)
+        grid.addWidget(QLabel("Width"), 2, 0)
+        grid.addWidget(self.strobe_width, 2, 1)
+        grid.addWidget(self.strobe_auto, 3, 0, 1, 2)
+        grid.addWidget(QLabel("Delay"), 4, 0)
+        grid.addWidget(self.strobe_delay, 4, 1)
+        grid.addWidget(self.strobe_info, 5, 0, 1, 2)
 
         self._syncing_strobe = True
+        self.strobe_wiring.setCurrentIndex(
+            max(0, self.strobe_wiring.findData(strobe.wiring))
+        )
+        self._apply_wiring_steps(strobe.wiring)
         self.strobe_enable.setChecked(strobe.enabled)
         self.strobe_width.setValue(strobe.width_ms)
         self.strobe_auto.setChecked(strobe.auto_delay)
@@ -200,11 +222,37 @@ class LedControlWidget(QWidget):
         self.strobe_delay.setEnabled(not strobe.auto_delay)
         self._syncing_strobe = False
         self.strobe_enable.toggled.connect(self._strobe_changed)
+        self.strobe_wiring.currentIndexChanged.connect(self._strobe_wiring_changed)
         self.strobe_width.valueChanged.connect(self._strobe_changed)
         self.strobe_auto.toggled.connect(self._strobe_changed)
         self.strobe_delay.valueChanged.connect(self._strobe_changed)
         self._update_strobe_info(read_camera=False)
         return box
+
+    def _apply_wiring_steps(self, wiring: str) -> None:
+        """Set the width and delay spin boxes' range and step for *wiring*."""
+        plogic = wiring == "plogic"
+        self.strobe_width.setRange(step_ms(wiring), 1000.0)
+        self.strobe_width.setSingleStep(_STEP_PLOGIC_MS if plogic else _STEP_DIRECT_MS)
+        self.strobe_delay.setSingleStep(_STEP_PLOGIC_MS if plogic else _STEP_DIRECT_MS)
+
+    def _strobe_wiring_changed(self, *_: object) -> None:
+        """Switch wiring: new steps, the times rounded for it, saved to settings."""
+        if self._syncing_strobe:
+            return
+        wiring = str(self.strobe_wiring.currentData() or "direct")
+        self._syncing_strobe = True
+        try:
+            self._apply_wiring_steps(wiring)
+            self.strobe_width.setValue(
+                round_strobe_ms(self.strobe_width.value(), wiring)
+            )
+            self.strobe_delay.setValue(
+                round_strobe_ms(self.strobe_delay.value(), wiring)
+            )
+        finally:
+            self._syncing_strobe = False
+        self._strobe_changed()
 
     def _strobe_changed(self, *_: object) -> None:
         """Save the strobe controls to settings and refresh the window readout."""
@@ -212,9 +260,10 @@ class LedControlWidget(QWidget):
             return
         strobe = SettingsV1.instance().epi.strobe
         strobe.enabled = self.strobe_enable.isChecked()
-        strobe.width_ms = _round_to_tick(self.strobe_width.value())
+        strobe.wiring = self.strobe_wiring.currentData() or "direct"
+        strobe.width_ms = round_strobe_ms(self.strobe_width.value(), strobe.wiring)
         strobe.auto_delay = self.strobe_auto.isChecked()
-        strobe.delay_ms = _round_to_tick(self.strobe_delay.value())
+        strobe.delay_ms = round_strobe_ms(self.strobe_delay.value(), strobe.wiring)
         self.strobe_delay.setEnabled(not strobe.auto_delay)
         self._flush_timer.start()
         self._update_strobe_info(read_camera=strobe.enabled)
@@ -243,27 +292,37 @@ class LedControlWidget(QWidget):
         exposure = float(getattr(svc, "last_known_exposure_ms", 0.0) or 0.0) or 10.0
         window = window_ms(exposure, readout)
         width = strobe.width_ms
+        step = step_ms(strobe.wiring)
         lines = []
         try:
             labels = list(resolve_led_channels(self._mmc, epi.card_address).values())
-            _mode, applied, note = ttl_plan(
+            mode, applied, note = ttl_plan(
                 read_tgled_firmware(self._mmc, labels), width
             )
+            mode_follows = mode == 22
         except StrobeUnavailable as exc:
-            applied, note = width, str(exc)
+            applied, note, mode_follows = width, str(exc), True
         except Exception:
-            applied, note = width, ""
+            applied, note, mode_follows = width, "", True
         if note:
             lines.append(note)
         delay = strobe.delay_ms
-        if strobe.auto_delay and (c := centred_delay_ms(window, applied)) is not None:
+        if (
+            strobe.auto_delay
+            and (c := centred_delay_ms(window, applied, step)) is not None
+        ):
             delay = c
         lines.append(
             f"All-rows window {window:.2f} ms (exposure {exposure:g} ms - readout "
             f"{readout:.2f} ms, {source}). Pulse {delay:g} to {delay + applied:g} ms."
         )
-        if warn := window_warning(window, delay, applied):
+        plogic = strobe.wiring == "plogic"
+        if warn := window_warning(window, delay, applied, plogic=plogic):
             lines.append(f"Warning: {warn}")
+        if not plogic:
+            period = applied if mode_follows else edge_pulse_ms(exposure, readout)
+            if warn := frame_warning(exposure, readout, delay, period):
+                lines.append(f"Warning: {warn}")
         self.strobe_info.setText("\n".join(lines))
 
     def _hook_service(self, svc: object | None) -> None:

@@ -278,8 +278,11 @@ def orca() -> FakeOrca:
 
 
 def _enable(**kw: Any) -> None:
+    """Turn the strobe on. The PLogic wiring unless the test says otherwise: the
+    tests in this module cover that path; ``test_epi_strobe_direct`` the default."""
     s = SettingsV1.instance().epi.strobe
     s.enabled = True
+    kw.setdefault("wiring", "plogic")
     for k, v in kw.items():
         setattr(s, k, v)
 
@@ -300,12 +303,18 @@ def test_strobe_is_off_by_default_and_rounds_to_ticks() -> None:
     s = EpiStrobeSettingsV1()
     assert s.enabled is False
     assert (s.width_ms, s.delay_ms, s.auto_delay, s.orca_output) == (1.0, 0.0, True, 0)
-    assert EpiStrobeSettingsV1(width_ms=1.1, delay_ms=2.4).width_ms == 1.0
-    assert EpiStrobeSettingsV1(width_ms=1.2, delay_ms=2.4).width_ms == 1.25
-    assert EpiStrobeSettingsV1(delay_ms=2.4).delay_ms == 2.5
+    p = {"wiring": "plogic"}
+    assert EpiStrobeSettingsV1(width_ms=1.1, delay_ms=2.4, **p).width_ms == 1.0
+    assert EpiStrobeSettingsV1(width_ms=1.2, delay_ms=2.4, **p).width_ms == 1.25
+    assert EpiStrobeSettingsV1(delay_ms=2.4, **p).delay_ms == 2.5
     assert _round_to_tick(0.37) == 0.25
-    # negative controls: below one tick, negative delay, bad connector
-    for bad in ({"width_ms": 0.1}, {"delay_ms": -1}, {"orca_output": 3}):
+    # negative controls: below one tick (PLogic), negative delay, bad connector
+    for bad in (
+        {"width_ms": 0.1, **p},
+        {"delay_ms": -1},
+        {"orca_output": 3},
+        {"width_ms": 0.0},
+    ):
         with pytest.raises(ValidationError):
             EpiStrobeSettingsV1(**bad)
 

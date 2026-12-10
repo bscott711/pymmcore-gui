@@ -27,6 +27,7 @@ from pydantic import (
     SerializerFunctionWrapHandler,
     TypeAdapter,
     ValidationError,
+    ValidationInfo,
     WrapSerializer,
     field_validator,
     model_serializer,
@@ -927,6 +928,14 @@ class EpiCameraSettingsV1(BaseModel):
 #: PLogic evaluation clock: 4 kHz, so every delay and width is a whole number of
 #: 0.25 ms ticks (``Z`` of a one-shot / delay cell counts clock pulses).
 STROBE_TICK_MS = 0.25
+#: Resolution used for the strobe times with direct wiring (the Orca's output
+#: delay and period are floating point; 0.01 ms is a sensible rounding).
+STROBE_DIRECT_RESOLUTION_MS = 0.01
+
+#: How the Orca's pulse reaches the TGLED: ``"direct"`` (Orca TIMING 1 straight to
+#: the TGLED's TTL IN, no PLogic) or ``"plogic"`` (Orca -> PLogic BNC2 -> cells 6/7
+#: -> BNC4 -> TTL IN).
+StrobeWiring = Literal["direct", "plogic"]
 
 
 def _round_to_tick(value: float) -> float:
@@ -934,21 +943,36 @@ def _round_to_tick(value: float) -> float:
     return round(round(value / STROBE_TICK_MS) * STROBE_TICK_MS, 6)
 
 
+def round_strobe_ms(value: float, wiring: str) -> float:
+    """Round a strobe time (ms) to the resolution of *wiring*."""
+    if wiring == "plogic":
+        return _round_to_tick(value)
+    return round(
+        round(value / STROBE_DIRECT_RESOLUTION_MS) * STROBE_DIRECT_RESOLUTION_MS, 6
+    )
+
+
 class EpiStrobeSettingsV1(BaseModel):
     """Stroboscopic EPI illumination: a short LED pulse inside the Orca exposure.
 
     Off by default; with ``enabled`` false EPI behaves exactly as without this
-    section. The pulse is timed by hardware: the Orca's programmable output starts
-    a PLogic delay and one-shot, which drive the TGLED's TTL IN (see
-    ``docs/epi_mode.md``). Times are in milliseconds and are rounded to the
-    PLogic's 0.25 ms ticks.
+    section. The pulse is timed by hardware. With ``wiring`` ``"direct"`` (the
+    default) the Orca's programmable output (TIMING 1) is cabled straight to the
+    TGLED's TTL IN and the Orca gives both the delay and the width; with
+    ``"plogic"`` the Orca starts a PLogic delay and one-shot, which drive the TTL
+    IN (see ``docs/epi_mode.md``). Times are in milliseconds, rounded to 0.01 ms
+    (direct) or to the PLogic's 0.25 ms ticks (plogic).
     """
 
     enabled: bool = False
     """Whether Snap, Live and the EPI MDA light the LED with a hardware pulse."""
-    width_ms: float = Field(default=1.0, ge=STROBE_TICK_MS, le=1000.0)
+    wiring: StrobeWiring = "direct"
+    """``"direct"`` (default) or ``"plogic"``. A settings file without this key
+    (written before direct wiring existed) loads as direct; an unknown value too."""
+    width_ms: float = Field(default=1.0, ge=STROBE_DIRECT_RESOLUTION_MS, le=1000.0)
     """Pulse width. Whole milliseconds are used when the TGLED firmware is older
-    than 3.30 (``RT Y`` has 1 ms resolution there)."""
+    than 3.30 (``RT Y`` has 1 ms resolution there); at least one tick with PLogic
+    wiring."""
     delay_ms: float = Field(default=0.0, ge=0.0, le=1000.0)
     """Delay of the pulse after the start of the all-rows-exposing window (the
     end of the Orca's readout). Ignored while ``auto_delay`` is on."""
@@ -957,12 +981,28 @@ class EpiStrobeSettingsV1(BaseModel):
     ``delay_ms`` is used when the window is unknown or has no room."""
     orca_output: int = Field(default=0, ge=0, le=2)
     """Which Orca output connector (``OUTPUT TRIGGER ...[n]``) is cabled to the
-    PLogic."""
+    TGLED (direct) or the PLogic."""
+
+    @field_validator("wiring", mode="before")
+    @classmethod
+    def _wiring(cls, value: object) -> object:
+        # An unknown value must never route to the PLogic: fall back to direct.
+        return value if value in ("direct", "plogic") else "direct"
 
     @field_validator("width_ms", "delay_ms", mode="after")
     @classmethod
-    def _tick(cls, value: float) -> float:
-        return _round_to_tick(value)
+    def _round(cls, value: float, info: ValidationInfo) -> float:
+        wiring = info.data.get("wiring", "direct")
+        rounded = round_strobe_ms(value, wiring)
+        if (
+            info.field_name == "width_ms"
+            and wiring == "plogic"
+            and rounded < STROBE_TICK_MS
+        ):
+            raise ValueError(
+                f"width_ms must be at least {STROBE_TICK_MS} ms with PLogic wiring"
+            )
+        return rounded
 
 
 class EpiSettingsV1(BaseMMSettings):
