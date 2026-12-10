@@ -182,6 +182,49 @@ def test_startup_camera_previews_split_layout(
     assert area2.dockWidgetsCount() == 1
 
 
+def test_emptied_central_area_gives_its_space_to_remaining_previews(
+    gui: MicroManagerGUI, qtbot: QtBot
+) -> None:
+    """Closing the previews in the central area must not leave the blank gradient.
+
+    EPI mode: the Kinetix previews (the first tabbed into the central area) are
+    closed and only the Orca, split to their right, is left; it has to fill the
+    window instead of sharing it with the empty central area.
+    """
+    from pymmcore_gui._qt.QtAds import CDockWidget
+    from pymmcore_gui._qt.QtWidgets import QWidget
+
+    gui.resize(1400, 900)
+    gui.show()
+    qtbot.waitExposed(gui)
+    docks: dict[str, CDockWidget] = {}
+    for label in ("Camera-1", "Camera-2", "Orca"):
+        docks[label] = dw = CDockWidget(f"Preview: {label}", gui)
+        dw.setWidget(QWidget())
+        gui._viewers_manager.previewViewerCreated.emit(dw, label)
+    central_area = cast("CDockAreaWidget", gui._central_dock_area)
+    assert gui._camera_preview_areas["Camera-1"] is central_area
+    # a viewer is open, so the placeholder is hidden behind it
+    qtbot.waitUntil(gui._central.isClosed)
+
+    docks["Camera-1"].toggleView(False)
+    docks["Camera-2"].toggleView(False)
+    qtbot.waitUntil(lambda: not central_area.isVisible())
+    # the splitter hands the space over on its next layout pass
+    qtbot.waitUntil(lambda: docks["Orca"].width() > 0.9 * gui.dock_manager.width())
+
+    # reopening the first preview brings its area back, still without the gradient
+    docks["Camera-1"].toggleView(True)
+    qtbot.waitUntil(central_area.isVisible)
+    assert gui._central.isClosed()
+
+    # with no viewer left, the placeholder is shown again
+    docks["Camera-1"].toggleView(False)
+    docks["Orca"].toggleView(False)
+    qtbot.waitUntil(lambda: not gui._central.isClosed())
+    assert central_area.isVisible()
+
+
 def test_ensure_camera_previews_noop_without_camera(
     gui: MicroManagerGUI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
