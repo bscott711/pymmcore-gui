@@ -1172,6 +1172,15 @@ class MicroManagerGUI(QMainWindow):
             except RuntimeError:  # C++ object already deleted
                 self._viewer_docks.discard(dw)
         with suppress(RuntimeError):  # window already being torn down
+            # The central area hides its title bar (tabs and close buttons)
+            # whenever only one dock in it is open. That is meant for the
+            # placeholder alone; with the placeholder hidden, a single preview
+            # left there would lose its tab and its close button.
+            if area := self._central.dockAreaWidget():
+                area.setDockAreaFlag(
+                    CDockAreaWidget.eDockAreaFlag.HideSingleWidgetTitleBar,
+                    not any_open,
+                )
             if self._central.isClosed() != any_open:
                 self._central.toggleView(not any_open)
 
