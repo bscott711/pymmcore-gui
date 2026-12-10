@@ -28,6 +28,9 @@ from pymmcore_gui._qt.QtAds import CDockManager, CDockWidget
 from pymmcore_gui._qt.QtCore import QCoreApplication, QEvent
 from pymmcore_gui._qt.QtWidgets import QApplication, QMainWindow, QWidget
 from pymmcore_gui._settings import SettingsV1, WindowSettingsV1
+import sys, pathlib
+sys.path.insert(0, str(pathlib.Path(__file__).parent.parent / 'tmp_probe'))
+from pins import dump_pins
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -263,6 +266,8 @@ def test_closing_current_runs_tab_mid_acquisition(
     )
     gc.collect()
     assert closed_store() is None
+    if live_stores() - base > len(LABELS):
+        dump_pins(NumpyDisplayStore, f"close_after={close_after} base={base}")
     assert live_stores() - base <= len(LABELS)
 
 
