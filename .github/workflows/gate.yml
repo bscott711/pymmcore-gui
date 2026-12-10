@@ -28,17 +28,22 @@ jobs:
     name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 50
+    # Windows is advisory until its 16 Windows-only failures are fixed (user decision
+    # 2026-12-09): it runs and reports, but a red Windows job does not fail the run.
+    continue-on-error: ${{ matrix.advisory }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
             pytest_args: ""
+            advisory: false
           # tests/test_main_window.py builds the full window with pygfx previews; on the
           # Windows runner the process dies there with an access violation (wgpu,
           # 2026-12-09), the TEST-05 family. It runs on ubuntu.
           - os: windows-latest
             pytest_args: --ignore=tests/test_main_window.py
+            advisory: true
     env:
       UV_FROZEN: 1
       UV_NO_SYNC: 1
