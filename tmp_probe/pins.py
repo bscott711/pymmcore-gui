@@ -1,5 +1,11 @@
 import gc
+import os
 import types
+
+
+def _p(msg):
+    with open(os.environ.get('PINS_OUT', 'pins.log'), 'a') as f:
+        f.write(msg + '\n')
 
 
 def _short(o):
