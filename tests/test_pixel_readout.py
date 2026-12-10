@@ -131,6 +131,7 @@ def _hover(p: Any, col: float, row: float) -> None:
     p._canvas._events.flush()
 
 
+@pytest.mark.requires_gpu
 def test_preview_hover_shows_pixel_and_leave_clears(preview: Any) -> None:
     h, w = 40, 60
     data = (100 * np.arange(h)[:, None] + np.arange(w)[None, :]).astype(np.uint16)
@@ -148,6 +149,7 @@ def test_preview_hover_shows_pixel_and_leave_clears(preview: Any) -> None:
     assert preview._readout.text() == ""
 
 
+@pytest.mark.requires_gpu
 def test_preview_hover_rounds_to_nearest_pixel_centre(preview: Any) -> None:
     data = (100 * np.arange(40)[:, None] + np.arange(60)[None, :]).astype(np.uint16)
     preview.append(data)
@@ -159,6 +161,7 @@ def test_preview_hover_rounds_to_nearest_pixel_centre(preview: Any) -> None:
     assert preview._readout.text() == "x=10  y=20  value=2010"
 
 
+@pytest.mark.requires_gpu
 def test_preview_hover_off_image_is_blank(preview: Any) -> None:
     preview.append(np.ones((40, 60), dtype=np.uint16))
     _hover(preview, 10, 20)
@@ -169,6 +172,7 @@ def test_preview_hover_off_image_is_blank(preview: Any) -> None:
     assert preview._readout.text() == ""
 
 
+@pytest.mark.requires_gpu
 def test_preview_hover_before_first_frame_is_blank(preview: Any) -> None:
     # the placeholder texture is 1x1 float; no frame has arrived yet
     preview._readout.setText("stale")
@@ -177,6 +181,7 @@ def test_preview_hover_before_first_frame_is_blank(preview: Any) -> None:
     assert preview.data is None or preview.data.size == 1
 
 
+@pytest.mark.requires_gpu
 def test_preview_readout_can_be_disabled(qtbot: QtBot) -> None:
     from pymmcore_gui.widgets.image_preview._pygfx_image import PygfxImagePreview
 

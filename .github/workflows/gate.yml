@@ -1,0 +1,105 @@
+name: Gate
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      # ruff 0.12.0 is the version in uv.lock
+      - run: uvx ruff@0.12.0 format --check .
+      - run: uvx ruff@0.12.0 check .
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    # Windows is advisory until its 16 Windows-only failures are fixed (user decision
+    # 2026-12-09): it runs and reports, but a red Windows job does not fail the run.
+    continue-on-error: ${{ matrix.advisory }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            pytest_args: ""
+            advisory: false
+          # tests/test_main_window.py builds the full window with pygfx previews; on the
+          # Windows runner the process dies there with an access violation (wgpu,
+          # 2026-12-09), the TEST-05 family. It runs on ubuntu.
+          - os: windows-latest
+            pytest_args: --ignore=tests/test_main_window.py
+            advisory: true
+    env:
+      UV_FROZEN: 1
+      UV_NO_SYNC: 1
+      PYTHONUNBUFFERED: 1 # a hung run still shows the last test in the log
+      PMM_REQUIRE_MM: 1 # a missing Micro-Manager fails the run instead of skipping tests
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: pymmcore-gui
+          fetch-depth: 0 # the version comes from git (setuptools-scm)
+
+      # pyproject.toml path sources (../CRISPy etc.) resolve beside the repo, at the SHAs
+      # in .github/siblings.txt (what the rig runs).
+      - name: Check out the siblings beside the repo
+        shell: bash
+        run: |
+          grep -v '^\s*#' pymmcore-gui/.github/siblings.txt | grep -v '^\s*$' |
+          while read -r dir repo sha _; do
+            git init -q "$dir"
+            git -C "$dir" fetch -q --depth 1 "https://github.com/$repo" "$sha"
+            git -C "$dir" checkout -q FETCH_HEAD
+            echo "$dir $(git -C "$dir" rev-parse HEAD)"
+          done
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: pymmcore-gui/uv.lock
+
+      - uses: pyvista/setup-headless-display-action@v4
+        with:
+          qt: true
+
+      # Without the `plugins` extra (peach-pit-plugin is private), uv does not need
+      # ../peach-pit-plugin to exist.
+      - name: Install
+        working-directory: pymmcore-gui
+        run: uv sync --frozen
+
+      # The action's own "auto" detection runs `uv run` outside the project and falls back to
+      # "latest", so read the device interface version (the 4th field of pymmcore's version)
+      # from the synced environment and hand it over.
+      - name: Device interface version
+        id: div
+        working-directory: pymmcore-gui
+        shell: bash
+        run: |
+          v=$(uv run python -c "import pymmcore; print(pymmcore.__version__.split('.')[3])")
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      # pymmcore-plus/setup-mm-test-adapters, pinned by commit (main on 2026-12-09)
+      - uses: pymmcore-plus/setup-mm-test-adapters@31681c9af4676362575c4e631f02474f37920e81
+        with:
+          version: ${{ steps.div.outputs.version }}
+
+      - name: Test
+        working-directory: pymmcore-gui
+        run: uv run pytest -v --color=yes -ra --tb=short --durations=15 ${{ matrix.pytest_args }}

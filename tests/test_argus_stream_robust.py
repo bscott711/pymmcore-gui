@@ -355,7 +355,14 @@ def test_an_older_runs_idle_does_not_overwrite_the_current_runs_label(
 # --- log and tunnel helpers --------------------------------------------------
 
 
-def test_the_log_buffer_hands_out_each_line_once(tmp_path: Path) -> None:
+def test_the_log_buffer_hands_out_each_line_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # `install` keeps its file handler in a module global; an earlier test in the run
+    # may have installed one for another folder (TEST-13). Start from none; restore.
+    monkeypatch.setattr(stream_log, "_file_handler", None)
+    root = logging.getLogger(stream_log.LOGGER_NAME)
+    handlers_before = list(root.handlers)
     buf = stream_log.StreamLogBuffer(maxlen=10)
     logger = logging.getLogger("test_argus_stream_robust.buffer")
     logger.addHandler(buf)
@@ -371,14 +378,19 @@ def test_the_log_buffer_hands_out_each_line_once(tmp_path: Path) -> None:
         assert buf.unsent()[1][0].endswith("three")
     finally:
         logger.removeHandler(buf)
-    stream_log.install(tmp_path)
-    stream_log.install(tmp_path)  # idempotent
-    root = logging.getLogger(stream_log.LOGGER_NAME)
-    assert root.handlers.count(stream_log.BUFFER) == 1
-    root.info("to the file")
-    for handler in root.handlers:
-        handler.flush()
-    assert "to the file" in (tmp_path / stream_log.LOG_FILE_NAME).read_text()
+    try:
+        stream_log.install(tmp_path)
+        stream_log.install(tmp_path)  # idempotent
+        assert root.handlers.count(stream_log.BUFFER) == 1
+        root.info("to the file")
+        for handler in root.handlers:
+            handler.flush()
+        assert "to the file" in (tmp_path / stream_log.LOG_FILE_NAME).read_text()
+    finally:
+        for handler in list(root.handlers):
+            if handler not in handlers_before:
+                root.removeHandler(handler)
+                handler.close()
 
 
 def test_a_busy_local_port_is_recognized() -> None:

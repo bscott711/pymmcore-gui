@@ -46,46 +46,21 @@ awareness, consider the lower-level library instead (the user's forks only). Rev
 
 ## Test
 
-- With Micro-Manager installed (a development PC with the demo adapters; CI once roadmap item 10 lands): `uv run pytest`.
-  Not in the rig's checkout: see the rig procedure below.
-- Without it (Argus): `uv run pytest` errors every test, because the autouse `mmcore` fixture in `tests/conftest.py`
-  loads `test_config.cfg` into a real core. What works today is `--noconftest` plus a fixture shim that is not in the repo
-  yet; roadmap item 10 replaces it with a `requires_mm` marker. The shim gives exactly two fixtures: a session-scoped
-  `qapp_cls` returning `pymmcore_gui._app.MMQApplication`, and an autouse `settings` that yields a fresh default
-  `Settings()` with `pymmcore_gui._settings._GLOBAL_SETTINGS` patched to it. From a worktree root, after
-  `uv sync --frozen` there (paste the block without its two leading spaces):
-
-  ```bash
-  SHIM=$(mktemp -d); cat > "$SHIM/argus_testplugin.py" <<'EOF'
-  import os
-  from unittest.mock import patch
-  os.environ["JUPYTER_PLATFORM_DIRS"] = "1"
-  import pytest
-  from pymmcore_plus import configure_logging
-  from pymmcore_gui import _app
-  from pymmcore_gui._settings import Settings
-  configure_logging(stderr_level="CRITICAL")
-  @pytest.fixture(scope="session")
-  def qapp_cls():
-      return _app.MMQApplication
-  @pytest.fixture(autouse=True)
-  def settings():
-      s = Settings()
-      with patch("pymmcore_gui._settings._GLOBAL_SETTINGS", s):
-          yield s
-  EOF
-  PYTHONPATH="$PWD/src:$SHIM" QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q -p no:cacheprovider \
-    --noconftest -p argus_testplugin --continue-on-collection-errors --ignore=tests/test_main_window.py tests
-  ```
-
-  Tests that need a real core error ("fixture 'mmcore' not found") or fail; `--noconftest` also drops the conftest's
-  `_mock_pyconify` fixture. Base at `81d7789`, each file run separately: 545 passed, 79 failed, 82 errors. 64 failures and
-  the 1 collection error (`CRISPy._section`) are CRISPy drift and pass on `deab8fc`; 15 failures and 81 errors need
-  Micro-Manager; `test_main_window` hangs at exit (TEST-05), hence the `--ignore`. No failure is a code bug. The command
-  above, in one process on 2026-12-04: 544 passed, 80 failed, 2 skipped, 82 errors; the extra failure,
-  `test_argus_stream_robust.py::test_the_log_buffer_hands_out_each_line_once`, passes alone (it depends on test order).
-- Lint: `uv run prek -a` (hooks: `uv run prek install -f`) fails at base: ruff check 2, both in `fix_preview.py`; mypy
-  276 = 35 src + 241 tests; pyright 491; typos 4. The gate is "no new errors"; `ruff format` already passes.
+- `uv run pytest` works everywhere. `tests/conftest.py` detects Micro-Manager (`find_micromanager()`): tests that need the
+  real core skip without it (marker `requires_mm`, or the `mmcore` fixture, which skips); tests that render with pygfx
+  skip without a wgpu device (`requires_gpu`). `PMM_REQUIRE_MM=1` (set in CI) turns a missing Micro-Manager into an
+  error, so a broken install cannot hide as skips. A dev PC with the demo adapters runs everything. Not in the rig's
+  checkout: see the rig procedure below.
+- CI (`.github/workflows/gate.yml`, jobs `test` on ubuntu and windows with Python 3.13, and `lint`: ruff format and check):
+  checks CRISPy, ndv and pymmcore-widgets out beside the repo at the SHAs in `.github/siblings.txt` (what the rig runs;
+  bump them there), `uv sync --frozen` without the `plugins` extra (the private `peach-pit-plugin` is not needed), installs
+  the MM test adapters, runs `uv run pytest`. Run `uvx ruff@0.12.0 format --check . && uvx ruff@0.12.0 check .` before pushing.
+- On Argus (no Micro-Manager, no GPU): from a worktree after `uv sync --frozen`, put a CRISPy checkout at the SHA in
+  `.github/siblings.txt` first on `PYTHONPATH` (`git -C ~/projects/science/CRISPy worktree add --detach /tmp/crispy-pin <sha>`,
+  then `PYTHONPATH=/tmp/crispy-pin/src QT_QPA_PLATFORM=offscreen .venv/bin/python -m pytest -q -p no:cacheprovider tests`;
+  CRISPy main fails 64 tests). Most tests run, the ones needing the core or a GPU skip.
+- Lint gate (CI): `ruff format --check` and `ruff check`, both clean. mypy (276 at 2026-12-04), pyright (491) and typos are
+  not gated yet.
 - On the rig, never run tests in its checkout. Per `~/projects/science/CLAUDE.md` "Rig PC": `tar` the tree, `scp -P 2222`
   it to `C:\Users\opm\tmp\<name>`, run the uv-managed CPython 3.13 with a small runner that adds the checkout's
   `.venv\Lib\site-packages`, puts `<name>\src` first and calls `pytest.main` with the repo conftest; delete it after.
@@ -155,8 +130,9 @@ module and its `main`.
 ## Conventions & Project Principles
 
 - Use `uv` for everything.
-- No CI run has ever happened on the fork, and its jobs cannot install the sibling sources, so CI is not a gate today;
-  the gate is the local check under "Test" (roadmap item 10).
+- CI (workflow "Gate", `gate.yml`: `test` on ubuntu and windows, `lint`) installs the siblings at `.github/siblings.txt` and is the gate
+  for PRs; see "Test". `bundle.yml` is manual only. Keep new tests runnable without Micro-Manager, or mark them
+  `requires_mm` / `requires_gpu`.
 - Resist using `setStyleSheet`.  Theming will be done application-wide.
 - All qt library objects should be imported from `pymmcore_gui._qt` (our custom
   wrapper around PyQt/PySide).

@@ -1,0 +1,8 @@
+# Sibling checkouts that pymmcore-gui builds against (path sources in pyproject.toml).
+# Format: <directory> <GitHub repo> <full commit SHA>   # branch, what the rig runs
+# The CI workflow checks each one out beside this repo at that SHA. The three below are
+# public. peach-pit-plugin (private) is not installed in CI: the `plugins` extra is
+# optional, and `uv sync --frozen` without it does not need the directory.
+CRISPy bscott711/CRISPy a10532594bcc008aadb3c254f6d50defdf83b088  # feat/piezo-led-joystick-on-ui-polish
+ndv bscott711/ndv 23e24e5733956e8b16aaafb175b99017b716ccbb  # main
+pymmcore-widgets bscott711/pymmcore-widgets 6c95e6c639c29ff237f5b6c00f82721dd10bd9b1  # feat/stage-set-origin
