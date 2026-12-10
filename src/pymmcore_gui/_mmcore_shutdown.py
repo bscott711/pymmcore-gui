@@ -311,7 +311,13 @@ def _close_leds(mmc: CMMCorePlus) -> None:
     try:
         from pymmcore_gui._settings import SettingsV1
         from pymmcore_gui.epi._led import all_leds_off
+        from pymmcore_gui.epi._strobe import active_session
 
+        if active_session() is not None:
+            from pymmcore_gui.epi._camera_service import restore_strobe
+
+            # TGLED percents 0, TTL off, PLogic cleared, Orca output back
+            restore_strobe("app shutdown")
         all_leds_off(mmc, SettingsV1.instance().epi.card_address, report="app shutdown")
     except Exception:
         logger.exception("Error closing LEDs during shutdown")

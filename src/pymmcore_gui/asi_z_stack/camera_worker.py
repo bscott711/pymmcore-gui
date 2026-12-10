@@ -43,8 +43,10 @@ from .worker_messages import (
     ArmLiveCmd,
     ErrorMsg,
     FrameMsg,
+    GetPropertiesCmd,
     GetROICmd,
     PropertiesSetMsg,
+    PropertyValuesMsg,
     ReadyMsg,
     RoiMsg,
     SetPropertiesCmd,
@@ -129,7 +131,9 @@ class CameraWorkerConfig:
     the trigger-neutral mode the EPI Orca runs in: no trigger, expose-out or
     timing property is ever written (whatever the camera exposes), so the camera
     stays in its own default (internal/software) trigger; exposure still goes
-    through ``setExposure``."""
+    through ``setExposure``. The camera's output-trigger properties
+    (``OUTPUT TRIGGER ...``) are the one exception: the EPI strobe may write them
+    through ``SetPropertiesCmd``."""
     geometry: tuple[int, int, str] | None = None
     """Optional ``(height, width, dtype)`` of this camera's frames, for callers
     that cannot snapshot it before spawn (``ReadyMsg`` carries none); consumed
@@ -399,13 +403,44 @@ def _frame_shape(img: np.ndarray) -> tuple[int, int]:
 _TIMING_PROP_KEYS = ("Timing", "Trigger", "Expose", "Port", "Readout", "Clear")
 
 
+#: Prefix of the Hamamatsu adapter's output-trigger properties (``OUTPUT TRIGGER
+#: KIND[0]``, ``... DELAY[0]``, ``... PERIOD UNITS`` and so on): the Orca's SMA
+#: output connectors, not the camera's trigger input.
+OUTPUT_TRIGGER_PREFIX = "OUTPUT TRIGGER"
+
+
+def _is_output_trigger_prop(prop: str) -> bool:
+    """Whether *prop* configures one of the camera's output-trigger connectors."""
+    return prop.upper().startswith(OUTPUT_TRIGGER_PREFIX)
+
+
 def _is_trigger_or_timing_prop(prop: str) -> bool:
     """Whether *prop* is a trigger/expose-out/timing property (see the keys above).
 
     Used by the trigger-neutral mode (``CameraWorkerConfig.manage_trigger`` False)
-    to refuse writing any such property. ``Exposure`` itself is not one.
+    to refuse writing any such property, so the camera keeps its own internal
+    trigger (``TriggerMode`` and friends stay untouched). ``Exposure`` itself is
+    not one. The camera's output-trigger properties (``OUTPUT TRIGGER ...``) are
+    exempt on purpose: the EPI strobe programs the Orca's programmable output
+    (user decision 2026-12-09, lifting the 2026-11-18 rule for these only); they
+    never change how the camera is triggered.
     """
+    if _is_output_trigger_prop(prop):
+        return False
     return prop != "Exposure" and any(k in prop for k in _TIMING_PROP_KEYS)
+
+
+def _read_properties(
+    mmc: CMMCorePlus, label: str, names: tuple[str, ...]
+) -> dict[str, tuple[str, tuple[str, ...]]]:
+    """``{name: (value, allowed values)}`` for the *names* the camera has."""
+    out: dict[str, tuple[str, tuple[str, ...]]] = {}
+    for name in names:
+        if not mmc.hasProperty(label, name):
+            continue
+        allowed = tuple(str(v) for v in mmc.getAllowedPropertyValues(label, name))
+        out[name] = (str(mmc.getProperty(label, name)), allowed)
+    return out
 
 
 def _read_camera_timing(mmc: CMMCorePlus, label: str) -> dict[str, str]:
@@ -1129,6 +1164,15 @@ def run_camera_worker(config: CameraWorkerConfig, conn: Connection) -> None:
                     conn.send(PropertiesSetMsg(label))
                 except Exception as exc:
                     conn.send(PropertiesSetMsg(label, error=str(exc)))
+            elif isinstance(cmd, GetPropertiesCmd):
+                try:
+                    conn.send(
+                        PropertyValuesMsg(
+                            label, _read_properties(mmc, label, cmd.names)
+                        )
+                    )
+                except Exception as exc:
+                    conn.send(PropertyValuesMsg(label, error=str(exc)))
             elif isinstance(cmd, GetROICmd):
                 try:
                     x, y, w, h = mmc.getROI(label)

@@ -6,6 +6,11 @@ move stage Z or the piezo, never touch the joystick wheels, and never call
 ``ensure_global_shutter_open`` (its unguarded ``CCA X=0`` is the BNC1 regression
 trap), ``configure_plogic_*``, ``set_plogic_evaluation_clock`` or
 ``setConfig("Lasers", ...)``. Everything else is a read, logged.
+
+The one PLogic exception is the stroboscopic illumination (``_strobe``, off unless
+``settings.epi.strobe.enabled``): it programs only cells 6 and 7 and the BNC2
+(input) / BNC4 (output) addresses, with its own commands (never the OPM helpers),
+and :func:`exit_epi` undoes it. OPM's cells 9-12 and BNCs 1, 3, 5-8 stay untouched.
 """
 
 from __future__ import annotations
@@ -361,6 +366,16 @@ def _check_galvo(mmc: CMMCorePlus, snap: TigerSnapshot) -> None:
         restore_live_offset(mmc)
 
 
+def _restore_strobe(context: str) -> None:
+    """Undo a strobe that is still programmed (TTL mode, PLogic cells, Orca output)."""
+    from pymmcore_gui.epi._strobe import active_session
+
+    if active_session() is not None:
+        from pymmcore_gui.epi._camera_service import restore_strobe
+
+        restore_strobe(context)
+
+
 def exit_epi(
     mmc: CMMCorePlus,
     snap: TigerSnapshot,
@@ -385,6 +400,10 @@ def exit_epi(
     """
     from pymmcore_gui._settings import SettingsV1
 
+    try:
+        _restore_strobe("leaving EPI mode")
+    except Exception:
+        logger.exception("Could not undo the strobe")
     try:
         card = SettingsV1.instance().epi.card_address
         all_leds_off(mmc, card, report="leaving EPI mode")
