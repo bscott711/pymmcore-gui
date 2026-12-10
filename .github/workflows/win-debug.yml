@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: [g1, g2, g3, g4, g5, mda1, mda2, mda3, mda4]
+        job: [mda1, mda2, mda3, mda4, mda5, mda6]
     env:
       UV_FROZEN: 1
       UV_NO_SYNC: 1
@@ -86,5 +86,5 @@ jobs:
           g3) run $(ls tests/test_asi*.py) tests/test_async_writer.py tests/test_bundle.py tests/test_main_window.py -k "not test_main_window or property_browser" ;;
           g4) run tests/test_camera_alignment_widget.py tests/test_camera_crop.py tests/test_camera_worker_service.py tests/test_cli.py tests/test_commit_headroom.py tests/test_config_save.py tests/test_main_window.py -k "not test_main_window or property_browser" ;;
           g5) run $(ls tests/test_crisp*.py) tests/test_main_window.py -k "not test_main_window or property_browser" ;;
-          mda*) run tests/test_mda_dock_retention.py ;;
+          mda*) export PINS_OUT="$PWD/pins.log" PYTHONPATH="$PWD/tmp_probe"; run -p dbgplugin tests/test_mda_dock_retention.py; echo '== pins'; grep -a '##PINS' pins.log | grep -av 'pins.py' | cut -c1-420 | head -150 ;;
           esac
