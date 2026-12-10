@@ -81,5 +81,5 @@ jobs:
           nogpu)
             echo "=== pins (isolated)"; uv run pytest -s -q -p no:cacheprovider --tb=line tests/test_mda_dock_retention.py 2>&1 | grep -a "##PINS\|passed\|failed" | head -150 ;;
           gpu_only)
-            echo "=== files a-m then main_window"; uv run pytest -q -p no:cacheprovider --tb=short -m "not requires_gpu" $(ls tests/test_[a-l]*.py) tests/test_main_window.py 2>&1 | tail -60 ;;
+            echo "=== files a-l, main_window, mda_dock_retention"; uv run pytest -s -q -p no:cacheprovider --tb=short -m "not requires_gpu" $(ls tests/test_[a-l]*.py) tests/test_main_window.py tests/test_mda_dock_retention.py 2>&1 | grep -a "##PINS\|passed\|failed\|ERROR at\|TEARDOWN\|Traceback\|File \"\|^E " | head -250 ;;
           esac
