@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: [m1, m2, m3, m4, m5]
+        job: [m1, m2]
     env:
       UV_FROZEN: 1
       UV_NO_SYNC: 1
@@ -77,8 +77,9 @@ jobs:
         continue-on-error: true
         shell: bash
         run: |
+          set +e
           export PINS_OUT="$PWD/pins.log"
-          for i in 1 2 3 4 5 6 7 8 9 10; do
-            uv run pytest -q -p no:cacheprovider --tb=line tests/test_mda_dock_retention.py 2>&1 | grep -a " passed\| failed" | head -3
+          for i in 1 2; do
+            uv run pytest -q -p no:cacheprovider --tb=line tests/test_mda_dock_retention.py 2>&1 | grep -a " passed\| failed" | head -3 || true
           done
           echo "== pins.log"; head -300 pins.log || true
