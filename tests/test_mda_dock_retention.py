@@ -133,6 +133,21 @@ def live_stores() -> int:
     return sum(isinstance(o, NumpyDisplayStore) for o in gc.get_objects())
 
 
+def settle_until(rig: _Rig, done: Callable[[], bool], rounds: int = 40) -> None:
+    """Settle until *done()* holds, for at most *rounds* settles (then return anyway).
+
+    The last owners of a store (deferred deletes, ndv's coalesced timers and its
+    asynchronous data responses) release it a few event-loop turns after the close.
+    A fixed single settle is enough on Linux; on Windows (15.6 ms timer ticks) it
+    sometimes was not, leaving one store counted as live (2 of 4 CI runs on
+    2026-12-10). The caller still asserts, so a store that is really pinned fails.
+    """
+    for _ in range(rounds):
+        if done():
+            return
+        rig.settle()
+
+
 @pytest.fixture
 def make_rig(qapp: QApplication) -> Iterator[MakeRig]:
     rigs: list[_Rig] = []
@@ -192,6 +207,7 @@ def test_closing_a_dock_frees_its_store_and_lock_state(make_rig: MakeRig) -> Non
     assert not rig.mgr._locked_axes
     assert not rig.mgr._lock_listeners
     assert "Camera-1" not in rig.mgr._mda_camera_viewers
+    settle_until(rig, lambda: live_stores() - base == len(LABELS) - 1)
     assert live_stores() - base == len(LABELS) - 1
     assert len(rig.mda_docks()) == len(LABELS) - 1
 
@@ -242,6 +258,9 @@ def test_closing_current_runs_tab_mid_acquisition(
     rig.run()
     rig.run()
     assert not errors
+    settle_until(
+        rig, lambda: closed_store() is None and live_stores() - base <= len(LABELS)
+    )
     gc.collect()
     assert closed_store() is None
     assert live_stores() - base <= len(LABELS)
