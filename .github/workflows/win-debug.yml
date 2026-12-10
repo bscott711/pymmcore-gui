@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        job: [mda1, mda2, mda3, mda4, mda5, mda6, mda7, mda8]
+        job: [a1, a2, a3, a4, b1, b2, b3, b4]
     env:
       UV_FROZEN: 1
       UV_NO_SYNC: 1
@@ -81,10 +81,6 @@ jobs:
           run() { uv run pytest -q -p no:cacheprovider --tb=short -m "not requires_gpu" "$@" 2>&1 | grep -av DEBUG | grep -a " passed\| failed\|ERROR at\|TEARDOWN\|^FAILED\|^ERROR\|^E  " | head -12; }
           MW='tests/test_main_window.py -k "not test_main_window or property_browser"'
           case "${{ matrix.job }}" in
-          g1) run tests/test_acquisition_record.py tests/test_actions.py tests/test_alignment_layers.py tests/test_app.py tests/test_main_window.py -k "not test_main_window or property_browser" ;;
-          g2) run $(ls tests/test_argus*.py) tests/test_main_window.py -k "not test_main_window or property_browser" ;;
-          g3) run $(ls tests/test_asi*.py) tests/test_async_writer.py tests/test_bundle.py tests/test_main_window.py -k "not test_main_window or property_browser" ;;
-          g4) run tests/test_camera_alignment_widget.py tests/test_camera_crop.py tests/test_camera_worker_service.py tests/test_cli.py tests/test_commit_headroom.py tests/test_config_save.py tests/test_main_window.py -k "not test_main_window or property_browser" ;;
-          g5) run $(ls tests/test_crisp*.py) tests/test_main_window.py -k "not test_main_window or property_browser" ;;
-          mda*) export PINS_OUT="$PWD/pins.log" PYTHONPATH="$PWD/tmp_probe"; run -p dbgplugin tests/test_mda_dock_retention.py; echo '== pins'; grep -a '##PINS' pins.log | grep -av 'pins.py' | cut -c1-420 | head -150 ;;
+          a*) uv run pytest -q -p no:cacheprovider --tb=short tests/test_mda_dock_retention.py 2>&1 | grep -a " passed\| failed\|^FAILED\|ERROR  \|^E  \|Error" | cut -c1-300 | head -40 ;;
+          b*) uv run pytest -q -p no:cacheprovider -p no:logging --tb=short tests/test_mda_dock_retention.py 2>&1 | grep -a " passed\| failed\|^FAILED" | cut -c1-300 | head -10 ;;
           esac
