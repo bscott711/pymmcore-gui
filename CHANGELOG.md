@@ -17,6 +17,16 @@ upstream.
 
 ## [Unreleased]
 
+### Changed
+
+- **EPI strobe: direct wiring is the default.** New setting `epi.strobe.wiring`
+  (`direct` or `plogic`; a settings file without it loads as `direct`). Direct:
+  Orca TIMING 1 goes straight to the TGLED's TTL IN, the Orca's output delay and
+  period time the pulse (`TTL X=22` on firmware 3.30+, `TTL X=20` with `RT Y`
+  below that) and no PLogic command is sent. The PLogic route is kept as
+  `plogic`. The LED panel's Strobe box has a Wiring selector. Not yet checked on
+  the rig.
+
 ### Fixed
 
 - **MDAs with "Park at sweep start" on got no camera triggers.** The volume

@@ -157,3 +157,33 @@ def test_all_off_without_a_strobe_sends_nothing_to_the_tiger(qtbot: QtBot) -> No
     w = _widget(core, qtbot)
     w.turn_all_off()
     assert core.tiger.commands == []
+
+
+def test_the_wiring_selector_defaults_to_direct_and_sets_the_steps(
+    qtbot: QtBot,
+) -> None:
+    w = _widget(_core(), qtbot)
+    s = SettingsV1.instance().epi.strobe
+    assert w.strobe_wiring.currentData() == "direct" and s.wiring == "direct"
+    assert w.strobe_width.singleStep() == 0.1 and w.strobe_width.minimum() == 0.01
+    w.strobe_width.setValue(1.37)
+    assert s.width_ms == 1.37  # direct keeps 0.01 ms
+    w.strobe_wiring.setCurrentIndex(w.strobe_wiring.findData("plogic"))
+    assert str(s.wiring) == "plogic"
+    assert w.strobe_width.singleStep() == 0.25 and w.strobe_width.minimum() == 0.25
+    assert s.width_ms == 1.25  # re-rounded to a tick on the switch
+    # negative control: switching back restores the finer step
+    w.strobe_wiring.setCurrentIndex(w.strobe_wiring.findData("direct"))
+    assert s.wiring == "direct" and w.strobe_width.singleStep() == 0.1
+
+
+def test_a_saved_plogic_wiring_is_shown_and_the_readout_follows_the_step(
+    qtbot: QtBot,
+) -> None:
+    _enable(wiring="plogic", auto_delay=True)
+    w = _widget(_core(), qtbot)
+    assert w.strobe_wiring.currentData() == "plogic"
+    assert w.strobe_width.singleStep() == 0.25
+    direct = _widget(_core(), qtbot)
+    direct.strobe_wiring.setCurrentIndex(direct.strobe_wiring.findData("direct"))
+    assert direct.strobe_width.singleStep() == 0.1
