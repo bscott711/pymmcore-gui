@@ -8,7 +8,7 @@ real CDockManager), so no Micro-Manager and no ``mmcore`` fixture is needed.
 from __future__ import annotations
 
 import gc
-import sys
+import threading
 import time
 import types
 import weakref
@@ -128,24 +128,6 @@ class _Rig:
 if TYPE_CHECKING:
     MakeRig = Callable[..., _Rig]
 
-# On the Windows CI runner a closed viewer's store is, in about half the runs, still
-# held when the live stores are counted (and in one run ndv raised "wrapped C/C++
-# object ... has been deleted" from a data response landing on the deleted widget).
-# Pin chain from the failing runs (2026-12-10): store <- _LabeledArrayWrapper <-
-# ndv ArrayViewer / DataRequest <- a finished data-request Future's done-callback <-
-# ndv's MainThreadInvoker closure, i.e. ndv's own in-flight data response. Settling for
-# seconds, flushing ndv's thread pool, dropping the invoker's last callable and
-# disabling log capture did not remove it, so the cause is not found; it only shows on
-# a slow runner. If it is real it is a transient RAM hold of a closed MDA tab's
-# store on a slow rig PC (the dock-retention feature exists to bound exactly that).
-# Not strict: on Linux and on fast runs the tests run and must pass.
-_win_flaky = pytest.mark.xfail(
-    sys.platform == "win32",
-    strict=False,
-    reason="ndv in-flight data response pins a closed viewer's store on a slow "
-    "Windows runner (2026-12-10); root cause not found",
-)
-
 
 def live_stores() -> int:
     gc.collect()
@@ -179,7 +161,6 @@ def test_docks_and_stores_are_bounded_over_many_runs(make_rig: MakeRig) -> None:
     assert rig.retention.run_count() == n_keep
 
 
-@_win_flaky
 def test_closing_a_dock_frees_its_store_and_lock_state(make_rig: MakeRig) -> None:
     rig = make_rig(keep_runs=5)
     base = live_stores()
@@ -216,7 +197,6 @@ def test_closing_a_dock_frees_its_store_and_lock_state(make_rig: MakeRig) -> Non
     assert len(rig.mda_docks()) == len(LABELS) - 1
 
 
-@_win_flaky
 @pytest.mark.parametrize("close_after", [0, 3], ids=["before-1st-frame", "mid-run"])
 def test_closing_current_runs_tab_mid_acquisition(
     make_rig: MakeRig, monkeypatch: pytest.MonkeyPatch, close_after: int
@@ -268,7 +248,6 @@ def test_closing_current_runs_tab_mid_acquisition(
     assert live_stores() - base <= len(LABELS)
 
 
-@_win_flaky
 def test_closing_tab_with_ndv_request_in_flight_does_not_pin_the_store(
     make_rig: MakeRig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -301,6 +280,73 @@ def test_closing_tab_with_ndv_request_in_flight_does_not_pin_the_store(
     gc.collect()
     assert not errors
     assert [r() is not None for r in closed] == [False] * len(closed)
+
+
+@pytest.mark.parametrize("delivered", [False, True], ids=["read-blocked", "read-done"])
+def test_closing_tab_releases_store_while_a_data_read_is_in_flight(
+    make_rig: MakeRig, monkeypatch: pytest.MonkeyPatch, delivered: bool
+) -> None:
+    """A closed tab frees its store even while ndv's data read is still running.
+
+    The slow case (a loaded Windows runner, or a slow disk on the rig) is made to
+    happen on purpose: the wrapper's ``isel`` runs on ndv's worker thread and
+    blocks on an Event until after the tab is closed. That thread's frame (and,
+    once it returns, ndv's queued main-thread response: Future -> ArrayViewer ->
+    wrapper -> store) used to pin the whole display store; closing must drop the
+    wrapper's data and store reference instead.
+    """
+    errors: list[str] = []
+    monkeypatch.setattr(
+        "sys.excepthook", lambda et, ev, tb: errors.append(f"{et.__name__}: {ev}")
+    )
+    entered, release = threading.Event(), threading.Event()
+    armed = [False]
+    real_isel = _ndv_viewers._LabeledArrayWrapper.isel
+
+    def slow_isel(self: Any, index: Any) -> Any:
+        if armed[0] and threading.current_thread() is not threading.main_thread():
+            entered.set()
+            release.wait(10)  # a slow read, held until after the tab is closed
+        return real_isel(self, index)
+
+    monkeypatch.setattr(_ndv_viewers._LabeledArrayWrapper, "isel", slow_isel)
+
+    rig = make_rig(keep_runs=5)
+    seq = rig.start_run(loops=2)
+    rig.feed(seq, slice(0, 3))
+    for _ in range(4):
+        rig.settle()  # the viewers have their wrappers; no read is in flight
+    store = weakref.ref(rig.mgr._mda_camera_handlers["Camera-1"])
+    viewer = rig.mgr._mda_camera_viewers["Camera-1"]
+    dock_name = next(n for n in rig.mda_docks() if n.endswith("-Camera-1"))
+
+    armed[0] = True
+    viewer._request_data()
+    del viewer
+    deadline = time.monotonic() + 10
+    while not entered.is_set() and time.monotonic() < deadline:
+        rig.settle()  # ndv's debounce timer fires, the read starts and blocks
+    assert entered.is_set(), "the data read never started"
+
+    if delivered:
+        # the read finishes and ndv queues its response for the main thread, but the
+        # event loop has not delivered it yet
+        release.set()
+        time.sleep(0.2)
+    rig.dock_manager.dockWidgetsMap()[dock_name].closeDockWidget()
+    rig.settle()
+    assert dock_name not in rig.dock_manager.dockWidgetsMap()
+
+    # no waiting for the read: the store is already free
+    gc.collect()
+    assert store() is None
+    if not delivered:
+        release.set()  # let the blocked read finish, then ndv answers the dead tab
+    for _ in range(6):
+        rig.settle()
+    gc.collect()
+    assert store() is None
+    assert not errors
 
 
 def test_current_run_is_never_deleted_even_with_one_kept(make_rig: MakeRig) -> None:
