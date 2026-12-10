@@ -222,6 +222,9 @@ venv = ".venv"
 [tool.pytest.ini_options]
 minversion = "8.0"
 testpaths = ["tests"]
+addopts = ["--strict-markers"]
+# dump all thread stacks of a test stuck for 2 minutes (a hang is then visible in the CI log)
+faulthandler_timeout = 120
 filterwarnings = [
     "error",
     "ignore:Parsing dates involving a day of month::ipykernel",
