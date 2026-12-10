@@ -358,8 +358,8 @@ def test_an_older_runs_idle_does_not_overwrite_the_current_runs_label(
 def test_the_log_buffer_hands_out_each_line_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # `install` keeps its file handler in a module global; an earlier test in the run may
-    # have installed one for another folder (TEST-13). Start from none, and restore.
+    # `install` keeps its file handler in a module global; an earlier test in the run
+    # may have installed one for another folder (TEST-13). Start from none; restore.
     monkeypatch.setattr(stream_log, "_file_handler", None)
     root = logging.getLogger(stream_log.LOGGER_NAME)
     handlers_before = list(root.handlers)
