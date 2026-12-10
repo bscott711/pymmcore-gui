@@ -132,10 +132,12 @@ def check_leaks(request: FixtureRequest, qapp: QApplication) -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
-def _mock_pyconify(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _mock_pyconify(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
     """Mock pyconify.svg_path to avoid network requests in tests."""
-    svg_dir = tmp_path / "icons"
-    svg_dir.mkdir()
+    # not in the test's own tmp_path: tests assert what is in that folder
+    svg_dir = tmp_path_factory.mktemp("icons")
     _counter = 0
 
     def mock_svg_path(*key: str, color: str | None = None, **kwargs: object) -> Path:

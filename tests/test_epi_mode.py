@@ -597,7 +597,9 @@ def test_force_opm_waits_for_a_running_mda(
 
 
 @pytest.fixture
-def gui(qtbot: QtBot, monkeypatch: pytest.MonkeyPatch) -> Iterator[MicroManagerGUI]:
+def gui(
+    qtbot: QtBot, monkeypatch: pytest.MonkeyPatch, mmcore: CMMCorePlus
+) -> Iterator[MicroManagerGUI]:
     # The window's own config-load handler runs the session writers (no-ops
     # without PLogic); they are not part of a mode switch, so lift the guard the
     # ``lasers`` fixture put on them.

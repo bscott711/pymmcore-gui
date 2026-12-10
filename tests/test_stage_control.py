@@ -44,6 +44,7 @@ def test_an_unreadable_device_is_not() -> None:
     assert not is_piezo(mmc, "gone")
 
 
+@pytest.mark.requires_mm
 def test_the_panel_hides_zero_only_for_piezos(qtbot: QtBot) -> None:
     core = CMMCorePlus()
     core.loadSystemConfiguration()  # the demo config: XY and Z stages, no piezo

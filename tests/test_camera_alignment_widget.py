@@ -38,7 +38,9 @@ TOP_Y, BOTTOM_Y, REGION_X, REGION_SIZE = 10, 70, 10, 40
 
 
 @pytest.fixture
-def gui(qtbot: QtBot, qapp: QApplication) -> Iterator[MicroManagerGUI]:
+def gui(
+    qtbot: QtBot, qapp: QApplication, mmcore: CMMCorePlus
+) -> Iterator[MicroManagerGUI]:
     gui = MicroManagerGUI()
     qtbot.addWidget(gui)
     yield gui
