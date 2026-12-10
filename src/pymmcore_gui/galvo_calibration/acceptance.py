@@ -55,6 +55,7 @@ from pymmcore_gui.asi_z_stack.slice_calibration import (
     valid_uncertainty,
 )
 from pymmcore_gui.galvo_calibration import storage
+from pymmcore_gui.galvo_calibration.analysis import SINGLE_MOVE_MODE
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -66,6 +67,7 @@ if TYPE_CHECKING:
 __all__ = [
     "ACCEPTED_FORMAT",
     "METHOD_NAME",
+    "METHOD_NAME_SINGLE_MOVE",
     "AcceptOutcome",
     "AcceptedPreview",
     "CalibrationStatus",
@@ -83,6 +85,14 @@ logger = logging.getLogger(__name__)
 
 #: ``method`` of a record made by this calibration.
 METHOD_NAME = "stage-referenced bead shift, two stage axes (galvo_calibration)"
+#: ``method`` of a record made by the single-move fallback.
+METHOD_NAME_SINGLE_MOVE = (
+    "stage-referenced bead shift, single stage move with the camera pixel as "
+    "second ruler, single-move fallback: no axis-angle, orthogonality or "
+    "stage-scale check (galvo_calibration)"
+)
+#: Every ``method`` this calibration writes (and :func:`read_accepted` accepts).
+_METHODS = (METHOD_NAME, METHOD_NAME_SINGLE_MOVE)
 ACCEPTED_FORMAT = "galvo-calibration-accepted"
 #: How long to wait for the settings file to show the new record.
 SETTINGS_FILE_TIMEOUT_S = 5.0
@@ -95,6 +105,7 @@ _REQUIRED_RECORD_KEYS = ("slope_um_per_deg", "method", "measured_at")
 
 #: Fit fields copied into ``accepted.json`` as its summary.
 _FIT_SUMMARY_FIELDS = (
+    "mode",
     "step_um",
     "step_se_um",
     "slope_um_per_deg",
@@ -215,12 +226,14 @@ def build_record(
 ) -> SliceCalibrationV1:
     """The settings record of ``fit`` (stage-ruler slope), with provenance.
 
-    Plain floats; the slope is always given; ``raw_data_path`` is the absolute
-    run folder; ``measured_at`` is ISO 8601 with the timezone (``when``, default
-    now; a naive ``when`` is taken as local time); the uncertainty is None
-    unless it is a finite number >= 0. Pass the time the data were measured
-    (``CalibrationRun.measured_at`` / ``RunAnalysis.measured_at``, through
-    :func:`parse_when`), not the time of the click.
+    ``method`` is :data:`METHOD_NAME_SINGLE_MOVE` for a single-move fit
+    (``fit.mode``) and :data:`METHOD_NAME` otherwise. Plain floats; the slope is
+    always given; ``raw_data_path`` is the absolute run folder; ``measured_at``
+    is ISO 8601 with the timezone (``when``, default now; a naive ``when`` is
+    taken as local time); the uncertainty is None unless it is a finite number
+    >= 0. Pass the time the data were measured (``CalibrationRun.measured_at`` /
+    ``RunAnalysis.measured_at``, through :func:`parse_when`), not the time of
+    the click.
     """
     when = datetime.now().astimezone() if when is None else when.astimezone()
     unc = valid_uncertainty(float(fit.slope_se_um_per_deg))
@@ -228,7 +241,9 @@ def build_record(
         slope_um_per_deg=float(fit.slope_um_per_deg),
         uncertainty_um_per_deg=unc,
         measured_at=when.isoformat(timespec="seconds"),
-        method=METHOD_NAME,
+        method=(
+            METHOD_NAME_SINGLE_MOVE if fit.mode == SINGLE_MOVE_MODE else METHOD_NAME
+        ),
         sample=str(sample),
         raw_data_path=str(Path(run_dir).absolute()),
     )
@@ -543,9 +558,9 @@ def read_accepted(path: str | Path) -> AcceptedPreview:
     accepted galvo calibration, has an unknown or newer ``format_version``, lacks a
     required key (``format``, ``format_version``, ``accepted_at``, ``record`` and,
     in the record, ``slope_um_per_deg``, ``method``, ``measured_at``), was not made
-    by :data:`METHOD_NAME`, has a slope that is not plausible, or has a
-    ``measured_at`` that is not a usable date or lies in the future, or an
-    uncertainty that is neither absent nor a finite number >= 0.
+    by :data:`METHOD_NAME` or :data:`METHOD_NAME_SINGLE_MOVE`, has a slope that is
+    not plausible, or has a ``measured_at`` that is not a usable date or lies in
+    the future, or an uncertainty that is neither absent nor a finite number >= 0.
     """
     file = Path(path)
     if file.is_dir():
@@ -595,7 +610,7 @@ def read_accepted(path: str | Path) -> AcceptedPreview:
         probs.append(f"The record is invalid ({e}).")
         return prev
     prev.record = rec
-    if raw.get("method") is not None and rec.method != METHOD_NAME:
+    if raw.get("method") is not None and rec.method not in _METHODS:
         probs.append(
             f"The record was not made by this calibration (method {rec.method!r})."
         )

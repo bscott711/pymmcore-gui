@@ -29,6 +29,9 @@ true slope on the rig and, when you confirm, makes every later acquisition use i
 6. The fit assumes a few fixed numbers (see Limits: saturation level, camera pixel, sheet angle) and a sign for the tilt
    of the stage plane, which is established for the default ascending sweep (see **The tilt sign** below).
 
+This is the **full** mode. The panel also has a **single-move** mode, a quicker fallback with fewer cross-checks (see
+**The single-move mode** below). Everything on this page applies to the full mode unless it says otherwise.
+
 ## How to run it
 
 The exact procedure on the rig is kept with the run notes. The generic steps:
@@ -37,10 +40,10 @@ The exact procedure on the rig is kept with the run notes. The generic steps:
 2. Put a bead sample under the objective, focused, with the beads in the field of view and sparse enough to be told
    apart (about 30 or more beads in the first volume). Describe the sample in the **Sample** field; it is required and
    is stored with the calibration.
-3. Choose the **laser preset** and set the **exposure**, number of **planes**, **nominal step**, the stage **moves** and
-   the **settle time**. The defaults are 161 planes at 0.5 um (an 80 um scan), moves of 10 and 20 um, 20 ms exposure,
-   0.5 s settle. The panel shows the scan length and how many volumes will be taken (reference, plus and minus each
-   move on stage X and Y, and a return to the start). Pick moves that keep at least 20 beads matched.
+3. Choose the **mode** (full, or single move; see **The single-move mode**), the **laser preset** and set the
+   **exposure**, number of **planes**, **nominal step**, the stage **moves** and the **settle time**. The defaults are 161 planes at 0.5 um (an 80 um scan), moves of 10 and 20 um, 20 ms exposure,
+   0.5 s settle. The panel shows the scan length and how many volumes will be taken (in the full mode: reference, plus
+   and minus each move on stage X and Y, and a return to the start). Pick moves that keep at least 20 beads matched.
 4. Choose the **output folder** (default `~/galvo_calibration`). Each run makes its own time-stamped folder in it.
 5. **Start**. Nothing else on the rig may run: Start refuses while an acquisition runs, and the checks it makes (OPM
    mode, light-sheet engine, stage, laser preset, galvo device, moves in range) are listed in the panel when they fail.
@@ -152,15 +155,86 @@ size of the correction, the advice to level the sample to make the result indepe
 row direction would give ("if this camera were mounted mirrored the result would be X um/deg"). That warning does not
 block Accept. With 1 degree of tilt along the scan the wrong sign would be about 2 % off in the slope.
 
+## The single-move mode
+
+**When to use it.** For a quick check: take one step with the galvo, then one step with the stage to bring the bead back
+to the same place, and the two together give the slope. It takes one volume after one stage move (the full mode at its defaults
+takes eight, then the return), and makes no move along stage Y. It also checks less than the full mode (see **What it does not check**), so use the full mode for
+a calibration you want to rely on.
+
+**What it does on the rig.** A reference volume at the start position, then ONE volume after a move of `+d` along stage
+X (stage X is the scan axis on this rig: moving it carries a bead through the light sheet), then a return to the start
+position with a last volume there. The stage is never moved along Y. The stage, galvo, lasers, laser preset and
+autoshutter are put back at the end, cancelled or failed too, and the restore report is the same as in the full mode.
+
+**In the panel.** Choose **Single move (stage X only)** in the mode selector. The **Moves** list is then replaced by one
+distance, default 10 um. Everything else (sample, laser preset, exposure, planes, nominal step, settle, output folder)
+is as in the full mode. The same limits on the move apply: the move may not exceed the move limit (50 um by default, 100
+um at most) and may not be more than 25 % of the scan length (20 um for the default 80 um scan), and a distance of 0
+is refused. A move that shifts the beads by fewer than about 10 nominal planes (the distance divided by the nominal
+step) is warned about, not blocked: 1 um at a 0.5 um step is 2 planes and costs about 5 % in bead localisation, so use
+5 um or more (10 um is better, and the default).
+
+**The axis is a plan field.** `move_axis` in the plan is `"x"` by default and is not shown in the panel. `"y"` is accepted
+by the plan, but a move along stage Y does not run through the light sheet here, so the analysis refuses it ("the move
+axis is not the scan axis") after the run has put the rig back.
+
+**The maths.** With `D` the move length read back from the stage, `(dk, du, dv)` the shift of the beads between the
+reference and the moved volume (planes, rows, columns), `p` the camera pixel (0.136 um) and `theta` the sheet angle
+(60 degrees):
+
+```text
+Dx = p dv                                  (the part of the move along the columns)
+Dz = p sin(theta) du                       (the part along the light sheet's depth)
+scan component = sqrt(D^2 - Dx^2 - Dz^2)   (the part along the scan axis)
+step  = (scan component - tilt shear) / dk       tilt shear = row_sign p cos(theta) du
+slope = step / deg_per_plane
+```
+
+The scan component does not assume which stage axis scans; it is found from the move length and the measured shift. The
+tilt shear is the same correction as in the full
+mode, with the row sign of **The tilt sign** (-1 in use). The uncertainty is statistical only: the errors of the three
+shifts of the moved volume, each widened by a floor of 0.005, carried through the step. It excludes the stage scale,
+which moves the step one for one, and the camera pixel size, which enters through `Dx` and `Dz` and the tilt shear.
+
+**What it does not check.** The full mode measures and warns about these; the single-move mode does not, and its
+result says so in its first warning:
+
+- the angle of the scan axis against stage X, the orthogonality of the two stage axes and the stage scale (the pixel
+  ruler of the full mode, and the stage handedness): none of them is measured, they are stored as `null`, and the
+  result has no second ruler to compare with;
+- the fit residual (there is one move, so nothing is left over) and the chi2 scatter;
+- a scale error of the stage axis along the move: it moves the slope one for one and nothing in the result shows it.
+
+The result relies on the camera pixel size, 0.136 um in the sample, a fixed assumption (see Limits): the move is split
+into the scan component and the rest with it. The informational "tilt correction changes the step by X %" warning of the
+full mode is not given.
+
+**Warnings of the single-move result**, after the first: fewer than 10 planes of shift; less than half of the move along
+the scan axis; fewer than 10 matched beads in the moved volume; the plane shift from the two projections disagreeing;
+an ambiguous coarse bead match; no volume back at the start, or one that disagrees by more than 0.3 planes or pixels;
+a stage tilt above 2 degrees; the unconfirmed tilt sign (as in the full mode); an uncertainty above 1 % of the step.
+The run needs two volumes at least (a loaded folder with only the reference and the moved volume still gives a result,
+but with the warning that no drift check was possible); a second moved volume, a move of 0.5 um or less (no move) or a
+shift of less than one plane are refused.
+
+**What is stored.** The plan in `run.json` carries `mode` (`"full"` or `"single_move"`) and `move_axis`, and the fit in
+`result.json` carries `mode`. A run folder written before the mode existed has no `mode` and is analysed as a full
+run. **Load run folder...** and `python -m pymmcore_gui.galvo_calibration <run folder>` take the mode from the stored
+plan, so a single-move run is re-analysed as a single-move run. The text report starts with a "Mode: single move" line.
+Accept, Revert to nominal and Restore accepted value from folder work as for a full result. An accepted single-move value
+carries the single-move method (`acceptance.METHOD_NAME_SINGLE_MOVE`) in its `slope_method`, so the status line and the
+per-acquisition record say that it came from the fallback and not from the full measurement.
+
 ## The run folder
 
 One run is one folder `<output folder>/<YYYYMMDD-HHMMSS>`:
 
 | file | holds |
 |---|---|
-| `run.json` | the plan, software version, the start state of the rig, the stage positions read back for every volume, the `galvo_scan` record of the engine, the status and the restore report; rewritten after every volume, so a crash keeps what was measured |
+| `run.json` | the plan (with its `mode` and `move_axis`), software version, the start state of the rig, the stage positions read back for every volume, the `galvo_scan` record of the engine, the status and the restore report; rewritten after every volume, so a crash keeps what was measured |
 | `vol_<NN>_<camera>.npz` | the two max projections of volume `NN` from that camera (the camera label is made filename-safe) |
-| `result.json` | the fit of every camera (or why it failed), the camera chosen, and the bead counts (`reference_beads`, `matched_beads`) |
+| `result.json` | the fit of every camera (or why it failed, each fit with its `mode`), the camera chosen, and the bead counts (`reference_beads`, `matched_beads`) |
 | `accepted.json` | written only when the result is accepted: the new record, the one it replaced, a summary of the fit and the absolute run folder; an earlier `accepted.json` is moved to `accepted.<n>.json` (first free `n`), never overwritten |
 
 All of these JSON files are strict JSON: a number that is not finite is written as `null`, never as `NaN` or `Infinity`,
@@ -222,6 +296,8 @@ version's next settings write and the nominal slope is back in use. The calibrat
 ## Limits
 
 - The uncertainty is statistical only. It does not include a scale error of the stage.
+- The single-move mode checks neither the scan-axis angle, the orthogonality of the stage axes nor the stage scale, and
+  depends on the camera pixel size (see **The single-move mode**); only the full mode has the pixel ruler.
 - The stage's own scale is the reference. If it is off, the slope is off by the same fraction. The pixel ruler is a
   cross-check, not a second independent standard; look at the difference between the two rulers. Their agreement rules
   out a scale error **common to both stage axes** only. A scale error of the one stage axis along the scan direction
