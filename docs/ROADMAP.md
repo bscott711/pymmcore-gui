@@ -14,8 +14,8 @@ without a dependency can run in parallel when their files do not overlap.
 no longer blocked and build on `origin/main`, where the review's line numbers into those files (taken at `81d7789`) have
 moved. Its remaining plugin PR touches only `pyproject.toml` (an entry point) and `src/pymmcore_gui/galvo_calibration/`.
 EPI mode (`feat/epi-mode-toggle`, a950c72) is merged into main through `feat/epi-mode-integration`; the rig still runs
-its own worktree until the user switches it. The EPI findings (ids EPI-) and the rig switch steps follow in separate
-changes.
+its own worktree until the user switches it. The EPI findings (ids EPI-) are in the review's "EPI findings" table with
+their state; item 15 is the first fix PR (LED and mode safety). The rig switch steps follow in a separate change.
 
 | # | Item | Scope | Class | Depends on | State (2026-12-04) |
 |---|---|---|---|---|---|
@@ -33,6 +33,7 @@ changes.
 | 12 | Worker pipe protocol | L | safe, hardware-unverified | 3 | open |
 | 13 | Hardware profile checks at config load | M | safe (warnings) | none | open |
 | 14 | Remaining P3 cleanup | M | safe | 2, 6 | open |
+| 15 | EPI LED and mode safety | M | safe (failure paths only) | EPI merge (PR #76) | done, fake-tested only (`fix/epi-safety`) |
 
 ## 1. Lasers cannot stay on outside a volume
 
@@ -324,6 +325,24 @@ changes.
 - Class: safe.
 - Depends on: 2 and 6. Files: `asi_z_stack/engine.py` (ACQ-12), `widgets/_galvo_control.py`
   (GUI-09), `_snapshot_save.py` and `_async_writer.py` (REC-15), `tests/test_stage_control.py` (FORK-09).
+
+## 15. EPI LED and mode safety
+
+- What: on the EPI path, a failed LED close is retried once and then a sticky notice names the LED, at Snap, Live, each run,
+  run end, mode exit, the LED panel's All off and app shutdown, without stopping the run (EPI-01, EPI-23). EPI Snap, Live
+  and the CRISPy EPI snap are refused while the MDA runner is anywhere but idle, before any LED write, as main's OPM Snap
+  is (EPI-05, EPI-27, EPI-42). A config load from EPI stops Orca Live (EPI-22). The mode switch and `force_opm` use the
+  runner phase, as PR #74 does (EPI-25). A failed Orca spawn gives a sticky notice, stops the half-started worker and
+  says to leave and re-enter EPI; the run pre-check refuses a dead Orca worker with the restart message (EPI-07,
+  EPI-44, EPI-13). The Snap and Live stall guards and the close-time MDA join budget grow with the exposure (EPI-52,
+  EPI-11). EPI-26 (entry refused after the OPM Live stop) is pinned by a test: main's laser guard closes the lasers.
+- Why: each only acts after something has already gone wrong, so none changes what the rig does during a good run.
+- Class: safe. OPM behaviour is unchanged (`tests/test_opm_mode_pinning.py` green; the new service hooks do nothing in the
+  OPM service).
+- State: done in `fix/epi-safety`, fake-tested only (no Orca or TGLED on Argus); re-check the EPI "Rig checklist" in
+  `docs/epi_mode.md` when the rig is next updated. Not built, needs the user's word: EPI-06, EPI-14/24/45, EPI-20, EPI-10;
+  the record (EPI-40, 41, 02, 08, 47, 43, 03) is handoff 4; settings and panel (EPI-29, 46, 30, 48) are not scheduled.
+  Also not done: an Orca spawn still in flight when the app closes keeps its worker (part of EPI-07).
 
 ## Needs the user's word
 

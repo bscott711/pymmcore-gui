@@ -119,7 +119,7 @@ Version 1 runs a **single-plane time series** with `EPI LEDs` channels:
   message before anything moves);
 - at least one channel (a run with nothing to light is refused);
 - every channel must be an `EPI LEDs` preset that maps to a loaded, visible LED;
-- no lasers, PLogic or galvo are touched.
+- no lasers or galvo are touched, and no PLogic unless the [strobe](#stroboscopic-illumination-strobe) is on (then only its cells 6 and 7 and BNC2/BNC4).
 
 CRISP Z is **recommended but not enforced**. Lock CRISP Z (`CRISPAFocus:Z:32`) in
 the CRISPy panel before you start. The engine never moves Z. If the lock is
@@ -219,7 +219,119 @@ Camera Link. Defaults in `settings.epi.camera`:
 | Frame          | 2048 x 2048, `uint16`                        |
 | Pre-init props | none                                         |
 | Exposure       | standard `Exposure` property                 |
-| Trigger        | camera default; the app never sets a trigger |
+| Trigger        | internal (the app never changes the camera's trigger); the strobe, when on, programs only the `OUTPUT TRIGGER ...` properties |
+
+## Stroboscopic illumination (strobe)
+
+A short LED pulse (for example 1 ms) inside a longer Orca exposure (for example 12 ms),
+timed by hardware. **Off by default**: with the strobe off, Snap, Live and the MDA behave
+exactly as described above (the LED is opened, the frame taken, the LED closed), and
+nothing is sent to the PLogic, the TGLED's TTL registers or the Orca's output properties.
+OPM is never affected: the strobe lives in `src/pymmcore_gui/epi/_strobe.py`, uses only EPI
+paths, and touches none of OPM's PLogic cells (9-12) or BNCs (1, 3, 5-8).
+
+### How it works
+
+```
+Orca output [n]  --SMA to BNC-->  PLogic BNC2 (input)
+                                    cell 6: delay (NRT delay, `delay_ms`)
+                                      -> cell 7: one-shot (NRT, `width_ms`)
+                                        -> PLogic BNC4 (output) --BNC-->  TGLED TTL IN
+```
+
+- The Orca's **programmable output** (`OUTPUT TRIGGER KIND[n] = PROGRAMABLE`, positive,
+  delay 0, period 1 ms, source READOUT END if the camera offers it) rises when the
+  all-rows-exposing window starts (the end of the readout of the last line; Hamamatsu
+  SCAS0098E). The camera stays on its internal trigger.
+- PLogic cell 6 delays that edge by `delay_ms`; cell 7 makes a pulse of `width_ms`; BNC4
+  carries it to the TGLED. All times are whole 0.25 ms PLogic ticks (4 kHz clock). The
+  cards add their own delay of one to two evaluation cycles per cell (0.25 to 1 ms) and the
+  LED has its own rise time: **measure the real pulse with a photodiode** and adjust the delay.
+- The TGLED lights the chosen channel in TTL mode: **22** (the LED follows TTL IN, the
+  PLogic sets the width) when its firmware is 3.30 or newer; otherwise mode **20** with
+  `RT Y` = the width, which has 1 ms resolution and +-0.25 to 0.5 ms accuracy (the panel and
+  the log say so, and the width applied is the whole-millisecond one). Firmware below 3.14,
+  which has neither mode, refuses the strobe. The firmware is read once per run from the
+  card's read-only `FirmwareVersion` property (the same value the LED devices report).
+- Only the channel of the current preset (Snap, Live) or event (MDA) gets its percent;
+  the other three channels are written 0. The LED shutter path is not used for light.
+
+### Cabling (the user runs the cables; nothing is wired today)
+
+1. Orca output connector 1 (the one `OUTPUT TRIGGER ...[0]` drives; use the setting
+   `epi.strobe.orca_output` = 1 or 2 for the other two) to **PLogic front-panel BNC 2** with
+   an SMA-to-BNC cable. Check the Orca's output level: the PLogic input accepts 0 to 5 V (low
+   below about 0.95 V, high above about 1.6 V; absolute maximum 5.5 V).
+2. **PLogic front-panel BNC 4** to the **TGLED card's TTL IN** with a BNC cable.
+3. BNC2 and BNC4 are free in the app; BNC1 (camera trigger), BNC3 (global shutter) and
+   BNC5 to 8 (lasers) stay as they are. While the strobe runs the app makes BNC2 an input
+   (`CCA Y=0`) and BNC4 a push-pull output sourced from cell 7; leaving the strobe puts both
+   back to the type and source read before. Cells 6 and 7 are blank in the diSPIM Shutter
+   preset (which uses 1, 8, 10 and 12) and in OPM (9 to 12). Nothing is saved to the card
+   (`SS Z` is never sent), so a power cycle also clears the strobe programming.
+
+### Settings (`epi.strobe` in `pmm_settings.json`, and the LED panel)
+
+| Field | Meaning | Default |
+| ----- | ------- | ------- |
+| `enabled` | Strobe on for Snap, Live and the MDA | `false` |
+| `width_ms` | Pulse width, 0.25 to 1000 ms, rounded to 0.25 ms | `1.0` |
+| `delay_ms` | Delay after the start of the all-rows window, rounded to 0.25 ms; ignored in auto mode | `0.0` |
+| `auto_delay` | Centre the pulse in the window (exposure minus readout); falls back to `delay_ms` if it does not fit | `true` |
+| `orca_output` | Orca output connector 0, 1 or 2 that is cabled to the PLogic | `0` |
+
+The panel's Strobe box has the same controls and a live readout: the all-rows window
+(exposure minus readout), where the pulse falls in it, and a **warning, never a refusal**
+when it falls outside (or when there is no window because the exposure is not longer than
+the readout). The readout is the camera's `ReadoutTime` property when it can be read (the
+adapter's unit is not documented, so it is taken as seconds or milliseconds, whichever is
+closer to the row-timing model), otherwise the Flash4.0 row timing: about ROI-rows / 2 x 9.7 us
+(fast scan) or 30 us (slow scan). A full 2048-row frame therefore needs an exposure of about
+12 ms or more for a 1 ms pulse in fast scan; a 512-row ROI leaves about 7.5 ms of window at 10 ms.
+The exposure is re-read for each MDA event (auto delay follows it); Live's strobe is set
+when Live starts: restart Live after changing the exposure or the ROI.
+
+### What the app does
+
+At the start of Snap, Live or an MDA (first event): program the PLogic cells and BNCs; set
+every TGLED percent to 0; set `TTL X=<mode>` (and `RT Y` in mode 20); set the Orca output
+properties (units to milliseconds, source, polarity, delay, period, then kind); then write the
+chosen channel's percent. Between MDA events the percents are 0 again. At the end of a Snap,
+when Live stops (also when it stops by itself), at the end or a failure of an MDA, on leaving
+EPI mode, on a config load and at app exit, it restores in this order: TGLED percents to 0,
+then `TTL X=0` (so leaving TTL mode never gives continuous light), the Orca output properties
+to what they were, then the PLogic cells cleared and BNC2/BNC4 back. A step that fails is
+retried by the LED panel's **All off** and raises one notice that stays, which names the part.
+The LED panel's On buttons stay continuous light; they are refused while a strobe is programmed.
+
+The Orca is free-running on its internal trigger, so while it is armed it emits one pulse per
+frame (the same extra frames the LED-on path already exposes); the TGLED is in TTL mode only
+for the Snap, Live or MDA event, and the Orca is stopped between MDA events.
+
+Every EPI store records the settings actually applied: `extra.epi.strobe` in the run summary
+and in each frame's metadata (width and requested width, delay, auto, TTL mode, TGLED
+firmware, Orca output, exposure, readout and its source, window, cells and BNCs, any warning).
+With the strobe off the key is absent.
+
+### Rig test (first strobe)
+
+1. Close the app; cable the Orca output and the PLogic as above. Start the app, load the EPI
+   profile, switch to EPI.
+2. In the LED panel, tick **Strobe**: width 1 ms, centre on, full-frame ROI, exposure 12 ms
+   or more. Check the readout reads about 10 ms and the panel shows the firmware note (none
+   for 3.30+; a mode 20 note otherwise).
+3. Snap on a low percent. With a photodiode on a scope on the LED (and the PLogic BNC4 on a
+   second channel), confirm one pulse per frame about 1 ms wide inside the exposure, and
+   measure its delay from the Orca output edge. Adjust `delay_ms` (turn centring off) until it
+   sits where wanted.
+4. Check the Orca `OUTPUT TRIGGER ...` properties in the Property Browser return to their
+   previous values after Snap, and `describe_plogic_cell` for cells 6 and 7 reads blank.
+5. Live, then stop; an MDA of two LED channels; leave EPI mid-Live; each must leave the LED
+   dark, the TGLED out of TTL mode (the LED panel's On works again) and the BNCs restored.
+
+Not verified on hardware: the Orca property names and allowed values (read from the adapter's
+strings, not the live camera), that BNC2 accepts a rising edge from the Orca at its output level,
+the cell-clearing command, and the pulse delay and rise time (recon, 2026-12-09).
 
 ## Needs rig confirmation
 
@@ -284,6 +396,17 @@ note the BNC1 trigger count, frame counts and zarr shape each time.
      right frame count, `frame_meta` shows the right `extra.epi.led_pct` per
      channel and the CRISP Z state, and the engine sent no piezo or stage Z
      command.
+   Failure paths (added with the LED and mode safety fixes, which are tested
+   on fakes only; they act only after something went wrong):
+   - click Snap or Live in the first second after Run on an EPI run: it is
+     refused with a message that an MDA is running, and no LED lights;
+   - load a config (File > Load) while EPI Live runs: Live stops, the Orca
+     stops streaming and the LED goes dark;
+   - start the app with the Orca unplugged or its driver missing, enter EPI:
+     a notice that stays says the Orca worker failed to start; Snap, Live and
+     Run say to leave and re-enter EPI; re-entering after fixing it works;
+   - if an LED close ever fails (serial error), a notice that stays names the
+     LED: close it from the LED panel, or check the TGLED card.
 6. Back to OPM: repeat step 2. CRISP states are as you left them and both
    joystick wheels work.
 7. Restart the app: it starts in OPM, percentages are remembered, every LED is

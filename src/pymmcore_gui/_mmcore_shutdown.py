@@ -93,7 +93,7 @@ def shutdown_mmcore(
     mda_thread: Thread | None = None,
     camera_worker_service: CameraWorkerService | None = None,
     live_stop_timeout: float = _LIVE_STOP_TIMEOUT_S,
-    mda_cancel_timeout: float = _MDA_CANCEL_TIMEOUT_S,
+    mda_cancel_timeout: float | None = None,
     unload_timeout: float = _UNLOAD_TIMEOUT_S,
     worker_quiesce_timeout: float = _WORKER_QUIESCE_TIMEOUT_S,
     camera_service_shutdown_timeout: float = _CAMERA_SERVICE_SHUTDOWN_TIMEOUT_S,
@@ -118,9 +118,9 @@ def shutdown_mmcore(
        the workers down under it cuts the current volume short (a worker's
        early ``StoppedMsg`` reads as a normal end) and frees shared memory the
        thread may be reading. *mda_cancel_timeout* (default: the engine's arm
-       wait, stall wait and drain, plus teardown) covers that thread's own
-       stop path. If it times out, that is logged at ERROR and the rest of the
-       sequence runs anyway.
+       wait, stall wait and drain, plus teardown, plus one exposure when the EPI
+       engine is installed) covers that thread's own stop path. If it times
+       out, that is logged at ERROR and the rest of the sequence runs anyway.
     2. *camera_worker_service*, if given and active, is shut down before
        ``_stop_live``, whose ``mmc.isSequenceRunning()`` checks are no-ops
        for cameras owned by worker processes (``mmc`` never sees them
@@ -145,6 +145,8 @@ def shutdown_mmcore(
     """
     if mda_thread is None:
         mda_thread = getattr(mmc, _LAST_MDA_THREAD_ATTR, None)
+    if mda_cancel_timeout is None:
+        mda_cancel_timeout = _MDA_CANCEL_TIMEOUT_S + _epi_cancel_extra_s(mmc)
     mda_cancelled = False
     if _mda_is_running(mmc, mda_thread):
         _cancel_mda_and_wait(
@@ -165,6 +167,23 @@ def shutdown_mmcore(
     _shutdown_epi_camera_service(camera_service_shutdown_timeout)
     _quiesce_background_reads(worker_quiesce_timeout)
     _run_with_timeout(mmc.unloadAllDevices, unload_timeout, "unloadAllDevices")
+
+
+def _epi_cancel_extra_s(mmc: CMMCorePlus) -> float:
+    """Extra join seconds for the EPI engine: its frame wait grows with the exposure.
+
+    The budget is built from the OPM constants, whose stall guard is a flat 5 s;
+    an EPI event waits ``5 s + exposure``. Zero for any other engine.
+    """
+    try:
+        from pymmcore_gui.epi._engine import EpiMDAEngine
+
+        engine = mmc.mda.engine
+        if isinstance(engine, EpiMDAEngine):
+            return float(engine.cancel_wait_extra_s())
+    except Exception:
+        logger.exception("Could not work out the EPI exposure for the MDA join")
+    return 0.0
 
 
 def _shutdown_camera_worker_service(
@@ -292,8 +311,14 @@ def _close_leds(mmc: CMMCorePlus) -> None:
     try:
         from pymmcore_gui._settings import SettingsV1
         from pymmcore_gui.epi._led import all_leds_off
+        from pymmcore_gui.epi._strobe import active_session
 
-        all_leds_off(mmc, SettingsV1.instance().epi.card_address)
+        if active_session() is not None:
+            from pymmcore_gui.epi._camera_service import restore_strobe
+
+            # TGLED percents 0, TTL off, PLogic cleared, Orca output back
+            restore_strobe("app shutdown")
+        all_leds_off(mmc, SettingsV1.instance().epi.card_address, report="app shutdown")
     except Exception:
         logger.exception("Error closing LEDs during shutdown")
 

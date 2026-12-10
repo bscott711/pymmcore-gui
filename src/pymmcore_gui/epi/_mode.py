@@ -46,6 +46,28 @@ class EpiModeRefusal(RuntimeError):
     """
 
 
+def mda_in_progress(mmc: CMMCorePlus) -> bool:
+    """Whether the MDA runner is anywhere between the Run click and its last step.
+
+    ``mmc.mda.is_running()`` is already ``False`` while the runner finishes
+    (``teardown_sequence`` runs then), so the runner's phase counts too: any phase
+    but ``IDLE``. Same rule as the shutdown's ``_mda_is_running``. A core without
+    a ``status`` (a minimal fake) is judged by ``is_running()`` alone.
+
+    Raises
+    ------
+    Exception
+        Whatever ``mmc.mda.is_running()`` raises; the caller decides what that means.
+    """
+    from pymmcore_plus.mda import RunState
+
+    mda = mmc.mda
+    if mda.is_running():
+        return True
+    phase = getattr(getattr(mda, "status", None), "phase", None)
+    return isinstance(phase, RunState) and phase is not RunState.IDLE
+
+
 _active_controller: object | None = None
 
 
@@ -242,6 +264,25 @@ class ModeController(QObject):
         self._mode = ScopeMode.OPM
         return None
 
+    def _stop_epi_live(self) -> None:
+        """Stop Orca Live and drop its LED (a config load while EPI Live runs).
+
+        ``exit_epi`` closes the LEDs but never stops the Orca, so without this
+        the Orca keeps streaming in the dark under an OPM session. Never raises.
+        """
+        try:
+            svc = self._epi_service()
+            if getattr(getattr(svc, "state", None), "name", None) == "LIVE":
+                svc.stop_live()  # type: ignore[attr-defined]
+        except Exception:
+            logger.exception("Could not stop EPI Live while forcing OPM mode")
+        try:
+            from pymmcore_gui.epi._camera_service import close_live_led
+
+            close_live_led()
+        except Exception:
+            logger.exception("Could not close the EPI Live LED")
+
     def force_opm(self) -> None:
         """Return to OPM without preconditions (a config load is about to or did run).
 
@@ -253,11 +294,12 @@ class ModeController(QObject):
         if self._mode is ScopeMode.OPM:
             return
         try:
-            if self._mmc.mda.is_running():
+            if mda_in_progress(self._mmc):
                 logger.warning("Cannot leave EPI mode while an MDA is running")
                 return
         except Exception:
             logger.exception("Could not check for a running MDA")
+        self._stop_epi_live()
         try:
             from pymmcore_gui.epi import _tiger_guard
 

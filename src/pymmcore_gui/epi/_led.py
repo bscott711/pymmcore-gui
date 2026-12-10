@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 from pymmcore_plus import DeviceType
 
+from pymmcore_gui import _exceptions
 from pymmcore_gui.epi._mode import ScopeMode, current_mode
 
 if TYPE_CHECKING:
@@ -108,19 +109,91 @@ def apply_led(mmc: CMMCorePlus, label: str, pct: float) -> None:
     mmc.setShutterOpen(label, True)
 
 
-def all_leds_off(mmc: CMMCorePlus, card_address: str = DEFAULT_CARD_ADDRESS) -> None:
+class LedNotClosedError(RuntimeError):
+    """An LED could not be closed: the sample may still be lit."""
+
+    #: Keep the notification on screen until the user dismisses it.
+    persistent_notice = True
+
+
+#: Stands in for the labels when the TGLED channels cannot even be listed.
+ALL_LEDS = "all LEDs"
+
+
+def close_led(mmc: CMMCorePlus, label: str) -> bool:
+    """Close the LED *label*; on failure log it and try once more.
+
+    Returns ``True`` when the LED was closed, ``False`` when both tries raised.
+    Never raises. The retry only runs after a failure, so the normal sequence of
+    device writes is unchanged.
+    """
+    for attempt in (1, 2):
+        try:
+            mmc.setShutterOpen(label, False)
+        except Exception:
+            logger.exception("Could not close LED %s (try %d of 2)", label, attempt)
+        else:
+            return True
+    return False
+
+
+def report_led_not_closed(labels: Sequence[str], context: str) -> None:
+    """Tell the user, in a notice that stays, that *labels* may still be lit.
+
+    Stopping a running acquisition because of it stays the user's choice.
+    Never raises.
+
+    Parameters
+    ----------
+    labels : Sequence[str]
+        The LED device labels (or :data:`ALL_LEDS`) that could not be closed.
+    context : str
+        Where it happened (``"EPI Snap"``, ``"EPI run"``, ...).
+    """
+    if not labels:
+        return
+    err = LedNotClosedError(
+        f"Could not close {', '.join(labels)} ({context}); the sample may still "
+        "be lit. Close the LED from the LED panel, or check the TGLED card."
+    )
+    _exceptions.report_background_exception(err, "EPI LEDs")
+
+
+def all_leds_off(
+    mmc: CMMCorePlus,
+    card_address: str = DEFAULT_CARD_ADDRESS,
+    *,
+    report: str | None = None,
+) -> list[str]:
     """Close every TGLED channel (including hidden ones). Allowed in any mode.
 
     Only closes shutters: the intensity property is never written. A device that
-    is missing or unloaded is logged and skipped.
+    is missing or unloaded is logged and skipped. A failed close is retried once.
+    Never raises.
+
+    Parameters
+    ----------
+    mmc : CMMCorePlus
+        The main-process core.
+    card_address : str
+        The TGLED card's Tiger address.
+    report : str | None
+        When given and some LED could not be closed, raise one sticky notice that
+        names them, with this text as the place (see :func:`report_led_not_closed`).
+
+    Returns
+    -------
+    list[str]
+        The labels that could not be closed (empty on success; ``[ALL_LEDS]`` when
+        the channels could not be listed).
     """
     try:
         channels = resolve_led_channels(mmc, card_address)
     except Exception:
         logger.exception("Could not enumerate TGLED channels")
-        return
-    for label in channels.values():
-        try:
-            mmc.setShutterOpen(label, False)
-        except Exception:
-            logger.exception("Could not close LED %s", label)
+        failed = [ALL_LEDS]
+    else:
+        failed = [label for label in channels.values() if not close_led(mmc, label)]
+    if report is not None:
+        report_led_not_closed(failed, report)
+    return failed

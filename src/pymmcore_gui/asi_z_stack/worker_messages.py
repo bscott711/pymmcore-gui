@@ -117,6 +117,19 @@ class SetPropertiesCmd:
     values: tuple[tuple[str, str], ...]
 
 
+@dataclass(frozen=True)
+class GetPropertiesCmd:
+    """Read camera properties (value and allowed values). Only valid while idle.
+
+    Names the camera does not have are left out of the reply. Read-only; used by
+    the EPI strobe to remember the Orca's output-trigger settings before it
+    changes them, and to read the readout time.
+    """
+
+    camera_label: str
+    names: tuple[str, ...]
+
+
 # ---------------------------------------------------------------------------
 # Worker -> main process
 # ---------------------------------------------------------------------------
@@ -219,6 +232,20 @@ class PropertiesSetMsg:
     error: str | None = None
 
 
+@dataclass(frozen=True)
+class PropertyValuesMsg:
+    """Reply to :class:`GetPropertiesCmd`.
+
+    ``values`` maps each property the camera has to ``(value, allowed values)``
+    (an empty tuple of allowed values means "unrestricted"). ``error`` is set if
+    the read raised.
+    """
+
+    camera_label: str
+    values: dict[str, tuple[str, tuple[str, ...]]] = field(default_factory=dict)
+    error: str | None = None
+
+
 WorkerToMainMsg = (
     ReadyMsg
     | ArmedMsg
@@ -228,6 +255,7 @@ WorkerToMainMsg = (
     | ErrorMsg
     | RoiMsg
     | PropertiesSetMsg
+    | PropertyValuesMsg
 )
 MainToWorkerMsg = (
     ArmCmd
@@ -238,4 +266,5 @@ MainToWorkerMsg = (
     | SetROICmd
     | GetROICmd
     | SetPropertiesCmd
+    | GetPropertiesCmd
 )
