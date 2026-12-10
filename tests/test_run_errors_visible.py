@@ -343,20 +343,6 @@ def _run_real(
     qtbot.wait(_DELAY_MS * 10)  # past the grace, and past a second notice
 
 
-# A real run that fails at once can reach the threading excepthook before
-# `track_mda_thread` has stored the run's thread (it is set after `run_mda` returns), so
-# the hook files a generic notice and the errored-run path adds a second one. Reproduced
-# on main under load (`taskset -c 0` with busy loops); it flaked on a CI runner. Not
-# strict: it passes when the machine is idle. App fix wanted: record the thread before
-# it can fail (RACE-MDA-THREAD).
-_RACE = pytest.mark.xfail(
-    strict=False,
-    reason="MDA thread is recorded after it starts; an instant failure can be "
-    "reported as a generic thread notice",
-)
-
-
-@_RACE
 def test_real_errored_run_gives_one_sticky_notice(
     win: _main_window.MicroManagerGUI,
     core: CMMCorePlus,
@@ -375,7 +361,6 @@ def test_real_errored_run_gives_one_sticky_notice(
     assert win._last_run_label.text().startswith("Last run: ERRORED at ")
 
 
-@_RACE
 def test_real_errored_run_with_slow_writer_gives_one_notice(
     win: _main_window.MicroManagerGUI,
     core: CMMCorePlus,
@@ -397,7 +382,6 @@ class _RefusingEngine(_Engine):
         raise EpiSequenceRefused("The EPI engine only runs in EPI mode.")
 
 
-@_RACE
 def test_real_run_refused_by_the_epi_engine_gives_one_sticky_notice(
     win: _main_window.MicroManagerGUI,
     core: CMMCorePlus,
@@ -415,6 +399,61 @@ def test_real_run_refused_by_the_epi_engine_gives_one_sticky_notice(
         "Acquisition ended with an error: The EPI engine only runs in EPI mode."
     )
     assert win._last_run_label.text().startswith("Last run: ERRORED at ")
+
+
+def test_run_failing_before_run_mda_returns_gives_one_sticky_notice(
+    qtbot: QtBot,
+    qapp: QApplication,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """RACE-MDA-THREAD: the run thread is known as such from its first instruction.
+
+    The ordering that used to be a rare flake is forced: the caller of ``run_mda`` is
+    held until the run thread has failed and been through the threading excepthook, so
+    the thread is dead before ``run_mda`` returns it. Recording it only after the
+    return (the old ``track_mda_thread``) lets the hook file a generic notice and the
+    errored-run path add a second one.
+    """
+    monkeypatch.setattr(_main_window, "_ERRORED_RUN_NOTICE_DELAY_MS", _DELAY_MS)
+    monkeypatch.setattr(threading, "excepthook", _exceptions._threading_hook)
+    core = CMMCorePlus()
+    real_run_mda = core.run_mda
+
+    def _held_run_mda(*args: Any, **kwargs: Any) -> threading.Thread:
+        thread = real_run_mda(*args, **kwargs)
+        thread.join(timeout=10)  # the hook has run when the thread is gone
+        assert not thread.is_alive()
+        return thread
+
+    # `track_mda_thread` (in the window's constructor) wraps this one
+    monkeypatch.setattr(core, "run_mda", _held_run_mda)
+    win = _main_window.MicroManagerGUI(mmcore=core)
+    qtbot.addWidget(win)
+    core.mda.set_engine(_RefusingEngine(fail=False))
+
+    thread = core.run_mda(MDASequence(time_plan={"interval": 0, "loops": 2}))
+    assert getattr(core, _LAST_MDA_THREAD_ATTR) is thread
+    qtbot.waitUntil(lambda: win._last_run_label.text() != "", timeout=2000)
+    qtbot.wait(_DELAY_MS * 10)  # past the grace, and past a second notice
+
+    (note,) = win.nm.notifications()
+    assert note.sticky is True
+    assert note.message == (
+        "Acquisition ended with an error: The EPI engine only runs in EPI mode."
+    )
+
+
+def test_mda_run_called_directly_is_not_taken_for_the_run_thread(
+    win: _main_window.MicroManagerGUI, core: CMMCorePlus
+) -> None:
+    """Only the thread ``run_mda`` starts is recorded, not a caller of ``mda.run``."""
+    core.mda.set_engine(_Engine(fail=False))
+    core.mda.run(MDASequence(time_plan={"interval": 0, "loops": 1}))
+    assert getattr(core, _LAST_MDA_THREAD_ATTR, None) is None
+
+    thread = core.run_mda(MDASequence(time_plan={"interval": 0, "loops": 1}))
+    thread.join(timeout=10)
+    assert getattr(core, _LAST_MDA_THREAD_ATTR) is thread
 
 
 def test_real_healthy_run_shows_only_the_label(
