@@ -4,11 +4,9 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Manual only: the bundle cannot install the sibling path sources (same as the old CI), so
+# it failed on every PR. Re-enable the triggers once it checks the siblings out like gate.yml.
 on:
-  push:
-    branches: [main]
-    tags: [v*]
-  pull_request:
   workflow_dispatch:
 
 jobs:

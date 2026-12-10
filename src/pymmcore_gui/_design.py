@@ -52,7 +52,13 @@ def apply_dock_style(dock_manager: CDockManager) -> None:
     """
     dock_manager.setStyleSheet(dock_manager.styleSheet() + DOCK_TAB_STYLE)
 
+    def _repolish_tab(dock: CDockWidget) -> None:
+        try:
+            _repolish(dock.tabWidget())
+        except RuntimeError:
+            pass  # the dock was deleted before this deferred call ran
+
     def _on_dock_added(dock: CDockWidget) -> None:
-        QTimer.singleShot(0, lambda: _repolish(dock.tabWidget()))
+        QTimer.singleShot(0, lambda: _repolish_tab(dock))
 
     dock_manager.dockWidgetAdded.connect(_on_dock_added)

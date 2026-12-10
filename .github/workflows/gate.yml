@@ -1,0 +1,144 @@
+name: Gate
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      # ruff 0.12.0 is the version in uv.lock
+      - run: uvx ruff@0.12.0 format --check .
+      - run: uvx ruff@0.12.0 check .
+
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    # Windows was advisory until its 16 Windows-only failures were fixed (user decision
+    # 2026-12-09); it is a gate now (`advisory: false`).
+    continue-on-error: ${{ matrix.advisory }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            pytest_args: ""
+            gpu_pass: false
+            advisory: false
+          # The Windows runner has a software wgpu device (WARP), so the `requires_gpu`
+          # tests (pygfx canvases) run there, and they poison the rest of the session:
+          # the QRenderWidget canvases outlive their widgets ("Present finish error:
+          # wrapped C/C++ object of type QRenderWidget has been deleted"), after which
+          # later timer-driven tests time out (11 of the first 16 failures) and wgpu
+          # finally dies with an access violation (the former test_main_window ignore,
+          # TEST-05). Measured 2026-12-10 on the runner: without the `requires_gpu`
+          # tests the whole suite passes (1850), the `requires_gpu` tests pass alone
+          # (48) and so does test_main_window alone. So the two groups run in separate
+          # processes. On ubuntu the `requires_gpu` tests are skipped (no wgpu device)
+          # and one run covers everything.
+          - os: windows-latest
+            pytest_args: -m "not requires_gpu"
+            gpu_pass: true
+            advisory: false
+    env:
+      UV_FROZEN: 1
+      UV_NO_SYNC: 1
+      PYTHONUNBUFFERED: 1 # a hung run still shows the last test in the log
+      PMM_REQUIRE_MM: 1 # a missing Micro-Manager fails the run instead of skipping tests
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          path: pymmcore-gui
+          fetch-depth: 0 # the version comes from git (setuptools-scm)
+
+      # pyproject.toml path sources (../CRISPy etc.) resolve beside the repo, at the SHAs
+      # in .github/siblings.txt (what the rig runs).
+      - name: Check out the siblings beside the repo
+        shell: bash
+        run: |
+          grep -v '^\s*#' pymmcore-gui/.github/siblings.txt | grep -v '^\s*$' |
+          while read -r dir repo sha _; do
+            git init -q "$dir"
+            git -C "$dir" fetch -q --depth 1 "https://github.com/$repo" "$sha"
+            git -C "$dir" checkout -q FETCH_HEAD
+            echo "$dir $(git -C "$dir" rev-parse HEAD)"
+          done
+
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.13"
+          enable-cache: true
+          cache-dependency-glob: pymmcore-gui/uv.lock
+
+      - uses: pyvista/setup-headless-display-action@v4
+        with:
+          qt: true
+
+      # Without the `plugins` extra (peach-pit-plugin is private), uv does not need
+      # ../peach-pit-plugin to exist.
+      - name: Install
+        working-directory: pymmcore-gui
+        run: uv sync --frozen
+
+      # The action's own "auto" detection runs `uv run` outside the project and falls back to
+      # "latest", so read the device interface version (the 4th field of pymmcore's version)
+      # from the synced environment and hand it over.
+      - name: Device interface version
+        id: div
+        working-directory: pymmcore-gui
+        shell: bash
+        run: |
+          v=$(uv run python -c "import pymmcore; print(pymmcore.__version__.split('.')[3])")
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
+      # Some windows-2025-vs2026 images (20261207) have no `unzip` on Git bash's PATH, which
+      # the adapters action below calls ("unzip: command not found", exit 127, seen
+      # 2026-12-10 on 2 of 3 jobs). Provide it with 7-Zip when it is missing.
+      - name: Provide unzip on Windows
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if ! command -v unzip >/dev/null; then
+            mkdir -p "$RUNNER_TEMP/shim"
+            cat > "$RUNNER_TEMP/shim/unzip" <<'SH'
+          #!/usr/bin/env bash
+          # the one form the adapters action uses: unzip -o ARCHIVE -d DIR
+          [ "$1" = -o ] && shift
+          archive=$1; shift
+          [ "$1" = -d ] && dest=$2
+          7z x -y "$archive" "-o$dest" >/dev/null
+          SH
+            chmod +x "$RUNNER_TEMP/shim/unzip"
+            cygpath -w "$RUNNER_TEMP/shim" >> "$GITHUB_PATH"
+          fi
+
+      # pymmcore-plus/setup-mm-test-adapters, pinned by commit (main on 2026-12-09)
+      - uses: pymmcore-plus/setup-mm-test-adapters@31681c9af4676362575c4e631f02474f37920e81
+        with:
+          version: ${{ steps.div.outputs.version }}
+
+      - name: Test
+        working-directory: pymmcore-gui
+        shell: bash
+        run: uv run pytest -v --color=yes -ra --tb=short --durations=15 ${{ matrix.pytest_args }}
+
+      # a failure above must not hide this group
+      - name: Test (requires_gpu, own process)
+        if: ${{ !cancelled() && matrix.gpu_pass }}
+        working-directory: pymmcore-gui
+        shell: bash
+        run: uv run pytest -v --color=yes -ra --tb=short --durations=15 -m requires_gpu

@@ -17,6 +17,7 @@ from pymmcore_gui.widgets.camera_alignment import (
 )
 from pymmcore_gui.widgets.camera_alignment._layers import MODE_CAMERAS, MODE_REGIONS
 
+pytestmark = pytest.mark.requires_gpu
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
@@ -38,7 +39,9 @@ TOP_Y, BOTTOM_Y, REGION_X, REGION_SIZE = 10, 70, 10, 40
 
 
 @pytest.fixture
-def gui(qtbot: QtBot, qapp: QApplication) -> Iterator[MicroManagerGUI]:
+def gui(
+    qtbot: QtBot, qapp: QApplication, mmcore: CMMCorePlus
+) -> Iterator[MicroManagerGUI]:
     gui = MicroManagerGUI()
     qtbot.addWidget(gui)
     yield gui

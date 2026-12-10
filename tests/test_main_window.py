@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import gc
 import sys
+import urllib.error
 from typing import TYPE_CHECKING, cast
 from unittest.mock import patch
 
@@ -10,6 +12,7 @@ import useq
 from pymmcore_gui import MicroManagerGUI
 from pymmcore_gui._app import MMQApplication
 from pymmcore_gui._notification_manager import NotificationManager
+from pymmcore_gui._qt.QtCore import QCoreApplication, QEvent
 from pymmcore_gui._qt.QtWidgets import QApplication, QDialog, QMessageBox
 from pymmcore_gui.actions import CoreAction, WidgetAction
 from pymmcore_gui.widgets._toolbars import ShuttersToolbar
@@ -22,6 +25,30 @@ if TYPE_CHECKING:
     from pymmcore_gui._qt.QtAds import CDockAreaWidget
     from pymmcore_gui._settings import Settings
 
+pytestmark = pytest.mark.requires_mm
+
+
+@pytest.fixture(autouse=True)
+def _settle_windows_before_core_teardown(qtbot: QtBot) -> Iterator[None]:
+    """Deliver queued core signals, then delete leaked windows, before the core goes.
+
+    Several tests here build a second ``MicroManagerGUI`` that nothing closes. It is
+    a reference cycle, so it is deleted whenever the garbage collector gets to it. If
+    that falls between a queued ``systemConfigurationLoaded`` and its delivery, the
+    pymmcore widgets' ``DevicePropertyTable._rebuild_table`` runs on a deleted table
+    and pytest-qt reports "Exceptions caught in Qt event loop" as a teardown error
+    (Windows in 3 of 3 full runs, ubuntu once, 2026-12-10, different parametrizations).
+    Delivering first and collecting after makes the order the same every time.
+    """
+    yield
+    app = QApplication.instance()
+    assert app is not None
+    for _ in range(3):
+        app.processEvents()
+    gc.collect()
+    app.processEvents()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+
 
 @pytest.fixture
 def gui(qtbot: QtBot, qapp: QApplication) -> Iterator[MicroManagerGUI]:
@@ -30,14 +57,32 @@ def gui(qtbot: QtBot, qapp: QApplication) -> Iterator[MicroManagerGUI]:
     yield gui
 
 
-@pytest.mark.parametrize("w_action", list(WidgetAction))
+@pytest.mark.parametrize(
+    "w_action",
+    [
+        pytest.param(a, marks=pytest.mark.requires_gpu)
+        if a is WidgetAction.CAMERA_ALIGNMENT
+        else a
+        for a in WidgetAction
+    ],
+)
 def test_main_window_widget_actions(
     gui: MicroManagerGUI, w_action: WidgetAction
 ) -> None:
     gui = MicroManagerGUI()
     action = gui.get_action(w_action)
     with patch.object(QDialog, "exec", lambda x: x.show()):
-        wdg = gui.get_widget(w_action)
+        try:
+            wdg = gui.get_widget(w_action)
+        except urllib.error.URLError as exc:
+            # the install dialog lists the Micro-Manager versions from the download
+            # server (HTTP 404 from the CI runners on 2026-12-09); not our code
+            reason = f"needs the Micro-Manager download server: {exc}"
+            if isinstance(exc, urllib.error.HTTPError):
+                exc.close()  # else its socket is reported as unraisable in a later test
+            del exc
+            gc.collect()
+            pytest.skip(reason)
         assert w_action in gui._qactions
     if isinstance(wdg, QDialog):
         ...
@@ -105,6 +150,7 @@ def test_ndv_viewers_in_main_window(gui: MicroManagerGUI) -> None:
     assert central_area.dockWidgetsCount() == 2
 
 
+@pytest.mark.requires_gpu
 def test_startup_camera_previews_split_layout(
     gui: MicroManagerGUI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -146,6 +192,7 @@ def test_ensure_camera_previews_noop_without_camera(
     assert not gui._camera_preview_areas
 
 
+@pytest.mark.requires_gpu
 def test_mda_viewer_routed_to_own_camera_preview_area(
     gui: MicroManagerGUI, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -189,6 +236,7 @@ def test_main_window_notifications(gui: MicroManagerGUI) -> None:
         assert mock_show_error.call_args[0][0] == "Boom!"
 
 
+@pytest.mark.requires_gpu
 def test_snap(gui: MicroManagerGUI, qtbot: QtBot) -> None:
     """Test that snapping creates and updates a single image preview."""
     vm = gui._viewers_manager
@@ -331,6 +379,7 @@ def test_mda_engine_registered_when_asi_hardware_present(
     bool(sys.platform == "darwin"),
     reason="need to debug hanging test on macOS CI",
 )
+@pytest.mark.requires_gpu
 def test_stream(gui: MicroManagerGUI, qtbot: QtBot) -> None:
     """Test that streaming creates an image preview that receives frames."""
     from pymmcore_gui.widgets.image_preview._pygfx_preview import PygfxPreview
@@ -370,6 +419,7 @@ def test_mda(gui: MicroManagerGUI, qtbot: QtBot) -> None:
     assert vm._active_mda_viewer is not None
 
 
+@pytest.mark.requires_gpu
 def test_close_stops_live_and_unloads_devices(gui: MicroManagerGUI) -> None:
     """Closing the window while live must stop the camera and unload devices."""
     core = gui._mmc

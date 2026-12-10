@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
-from pymmcore_plus import CMMCorePlus, configure_logging
+from pymmcore_plus import CMMCorePlus, configure_logging, find_micromanager
 from pymmcore_plus.core import _mmcore_plus
 
 from pymmcore_gui import _app
@@ -33,15 +33,66 @@ TEST_CONFIG = str(Path(__file__).parent / "test_config.cfg")
 
 configure_logging(stderr_level="CRITICAL")
 
+# A compatible Micro-Manager install (at least the test device adapters) is needed by
+# every test that uses the real core. Without one those tests are SKIPPED, not errored,
+# so `uv run pytest` is usable on a machine without Micro-Manager (Argus). CI sets
+# PMM_REQUIRE_MM=1 so a broken adapter install fails the run instead of skipping the
+# tests (TEST-14).
+HAS_MM = bool(find_micromanager())
+REQUIRE_MM = os.environ.get("PMM_REQUIRE_MM", "") not in ("", "0")
+NO_MM_REASON = "needs a Micro-Manager install (mmcore install --test-adapters)"
+
+
+def _gpu_device_available() -> bool:
+    """True if wgpu can open a device (pygfx previews and the alignment overlay)."""
+    try:
+        import wgpu
+
+        wgpu.utils.get_default_device()
+    except Exception:
+        return False
+    return True
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    config.addinivalue_line(
+        "markers",
+        "requires_mm: test needs a Micro-Manager install; skipped without one",
+    )
+    config.addinivalue_line(
+        "markers",
+        "requires_gpu: test renders with pygfx and needs a wgpu device; skipped "
+        "without one (the Linux CI runner has none)",
+    )
+    if REQUIRE_MM and not HAS_MM:
+        raise pytest.UsageError(
+            "PMM_REQUIRE_MM is set but no compatible Micro-Manager was found"
+        )
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    if not HAS_MM:
+        skip = pytest.mark.skip(reason=NO_MM_REASON)
+        for item in items:
+            if item.get_closest_marker("requires_mm") is not None:
+                item.add_marker(skip)
+    gpu_items = [i for i in items if i.get_closest_marker("requires_gpu")]
+    if gpu_items and not _gpu_device_available():
+        skip = pytest.mark.skip(reason="needs a wgpu (GPU or software Vulkan) device")
+        for item in gpu_items:
+            item.add_marker(skip)
+
 
 @pytest.fixture(scope="session")
 def qapp_cls() -> type[QApplication]:
     return _app.MMQApplication
 
 
-# to create a new CMMCorePlus() for every test
-@pytest.fixture(autouse=True)
+# a new CMMCorePlus() for every test, loaded with the test config
+@pytest.fixture()
 def mmcore() -> Iterator[CMMCorePlus]:
+    if not HAS_MM:
+        pytest.skip(NO_MM_REASON)
     # Clear the singleton so the new instance auto-registers via __init__
     _mmcore_plus._instance = None
     mmc = CMMCorePlus()
@@ -49,6 +100,21 @@ def mmcore() -> Iterator[CMMCorePlus]:
     yield mmc
     mmc.waitForSystem()
     _mmcore_plus._instance = None
+
+
+@pytest.fixture(autouse=True)
+def _fresh_mmcore(request: FixtureRequest) -> None:
+    """Make every test start from a fresh core, as the old autouse `mmcore` did.
+
+    With Micro-Manager the `mmcore` fixture (loaded with the test config) is created
+    for every test, exactly as before. Without it only the singleton is cleared, and a
+    test that asks for `mmcore` (directly or through another fixture) is skipped by
+    that fixture.
+    """
+    if HAS_MM:
+        request.getfixturevalue("mmcore")
+    else:
+        _mmcore_plus._instance = None
 
 
 # fresh default settings for every test
@@ -86,10 +152,12 @@ def check_leaks(request: FixtureRequest, qapp: QApplication) -> Iterator[None]:
 
 
 @pytest.fixture(autouse=True)
-def _mock_pyconify(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+def _mock_pyconify(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[None]:
     """Mock pyconify.svg_path to avoid network requests in tests."""
-    svg_dir = tmp_path / "icons"
-    svg_dir.mkdir()
+    # not in the test's own tmp_path: tests assert what is in that folder
+    svg_dir = tmp_path_factory.mktemp("icons")
     _counter = 0
 
     def mock_svg_path(*key: str, color: str | None = None, **kwargs: object) -> Path:

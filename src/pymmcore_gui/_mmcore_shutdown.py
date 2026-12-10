@@ -72,17 +72,50 @@ def track_mda_thread(mmc: CMMCorePlus) -> None:
     blocking hardware call (e.g. mid-``engine.setup_sequence()``). Capturing the
     real `Thread` and `.join()`-ing it (done in `shutdown_mmcore`) is not racy:
     it only returns once that thread has truly stopped talking to hardware.
+
+    The thread records itself as the first thing it does (by wrapping ``mmc.mda.run``),
+    not only after ``run_mda`` returns, so a run that fails at once is already known
+    as the run thread when the threading excepthook sees it (`_exceptions`).
     """
     if getattr(mmc, _RUN_MDA_WRAPPED_ATTR, False):
         return
     original_run_mda = mmc.run_mda
+    original_run = mmc.mda.run
+    lock = threading.Lock()
+    # The thread ``id`` of a ``run_mda`` caller whose run thread has not recorded
+    # itself yet; None otherwise (also for a ``mda.run`` called directly).
+    pending_caller: list[int | None] = [None]
+
+    @wraps(original_run)
+    def _recording_run(*args: Any, **kwargs: Any) -> Any:
+        # First statement of the run thread: record it before the runner, the engine
+        # or a writer can raise, so the threading excepthook (which runs after this
+        # thread ends) always finds it. ``run_mda`` only returns the Thread after
+        # starting it, which is too late for a run that fails at once.
+        me = threading.current_thread()
+        with lock:
+            if pending_caller[0] is not None and pending_caller[0] != me.ident:
+                pending_caller[0] = None
+                setattr(mmc, _LAST_MDA_THREAD_ATTR, me)
+        return original_run(*args, **kwargs)
 
     @wraps(original_run_mda)
     def _tracked_run_mda(*args: Any, **kwargs: Any) -> Thread:
-        thread = original_run_mda(*args, **kwargs)
+        with lock:
+            pending_caller[0] = threading.get_ident()
+        try:
+            thread = original_run_mda(*args, **kwargs)
+        except BaseException:
+            with lock:  # no thread was started (e.g. a run is already going)
+                pending_caller[0] = None
+            raise
+        # Not cleared on success: the new thread may not have reached
+        # ``_recording_run`` yet, and it clears this itself.
+        # Also set here: covers a ``run_mda`` that does not go through ``mda.run``.
         setattr(mmc, _LAST_MDA_THREAD_ATTR, thread)
         return thread
 
+    mmc.mda.run = _recording_run  # type: ignore[method-assign]
     mmc.run_mda = _tracked_run_mda  # type: ignore[method-assign]
     setattr(mmc, _RUN_MDA_WRAPPED_ATTR, True)
 
