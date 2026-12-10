@@ -318,7 +318,9 @@ PLogic wiring (alternative):
 | `auto_delay` | Centre the pulse in the window (exposure minus readout); falls back to `delay_ms` if it does not fit | `true` |
 | `orca_output` | Orca output connector 0, 1 or 2 that is cabled to the TGLED (direct) or the PLogic | `0` |
 
-The panel's Strobe box has the same controls (a Wiring selector, Direct or PLogic, whose choice also sets the step of the width and delay boxes) and a live readout: the all-rows window
+The panel's Strobe box has the same controls except `wiring` and `orca_output`: the panel always uses direct wiring
+(width and delay step 0.1 ms, rounded to 0.01 ms), and opening it switches a saved `plogic` to `direct`. The PLogic
+route stays in the code but has no control; the rig uses direct only (user, 2026-12-10). The box also has a live readout: the all-rows window
 (exposure minus readout), where the pulse falls in it, and a **warning, never a refusal**
 when it falls outside (or when there is no window because the exposure is not longer than
 the readout). The readout is the camera's `ReadoutTime` property when it can be read (the
@@ -360,7 +362,7 @@ With the strobe off the key is absent.
 
 1. Close the app; cable Orca TIMING 1 to the TGLED TTL IN as above (direct wiring, the
    default). Start the app, load the EPI profile, switch to EPI.
-2. In the LED panel, tick **Strobe** (Wiring: Direct): width 1 ms, centre on, full-frame ROI,
+2. In the LED panel, tick **Strobe**: width 1 ms, centre on, full-frame ROI,
    exposure 12 ms or more. Check the readout reads about 10 ms and the panel shows the
    firmware note (none for 3.30+; a mode 20 note otherwise).
 3. Snap on a low percent. With a photodiode on a scope on the LED, and the scope's second
