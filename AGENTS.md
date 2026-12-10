@@ -51,7 +51,7 @@ awareness, consider the lower-level library instead (the user's forks only). Rev
   skip without a wgpu device (`requires_gpu`). `PMM_REQUIRE_MM=1` (set in CI) turns a missing Micro-Manager into an
   error, so a broken install cannot hide as skips. A dev PC with the demo adapters runs everything. Not in the rig's
   checkout: see the rig procedure below.
-- CI (`.github/workflows/ci.yml`, jobs `test` on ubuntu and windows with Python 3.13, and `lint`: ruff format and check):
+- CI (`.github/workflows/gate.yml`, jobs `test` on ubuntu and windows with Python 3.13, and `lint`: ruff format and check):
   checks CRISPy, ndv and pymmcore-widgets out beside the repo at the SHAs in `.github/siblings.txt` (what the rig runs;
   bump them there), `uv sync --frozen` without the `plugins` extra (the private `peach-pit-plugin` is not needed), installs
   the MM test adapters, runs `uv run pytest`. Run `uvx ruff@0.12.0 format --check . && uvx ruff@0.12.0 check .` before pushing.
@@ -126,7 +126,7 @@ module and its `main`.
 ## Conventions & Project Principles
 
 - Use `uv` for everything.
-- CI (`ci.yml`: `test` on ubuntu and windows, `lint`) installs the siblings at `.github/siblings.txt` and is the gate
+- CI (workflow "Gate", `gate.yml`: `test` on ubuntu and windows, `lint`) installs the siblings at `.github/siblings.txt` and is the gate
   for PRs; see "Test". `bundle.yml` is manual only. Keep new tests runnable without Micro-Manager, or mark them
   `requires_mm` / `requires_gpu`.
 - Resist using `setStyleSheet`.  Theming will be done application-wide.

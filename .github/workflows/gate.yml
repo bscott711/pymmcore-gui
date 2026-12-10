@@ -1,4 +1,4 @@
-name: CI
+name: Gate
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -31,7 +31,14 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        include:
+          - os: ubuntu-latest
+            pytest_args: ""
+          # tests/test_main_window.py builds the full window with pygfx previews; on the
+          # Windows runner the process dies there with an access violation (wgpu,
+          # 2026-12-09), the TEST-05 family. It runs on ubuntu.
+          - os: windows-latest
+            pytest_args: --ignore=tests/test_main_window.py
     env:
       UV_FROZEN: 1
       UV_NO_SYNC: 1
@@ -90,4 +97,4 @@ jobs:
 
       - name: Test
         working-directory: pymmcore-gui
-        run: uv run pytest -v --color=yes -ra
+        run: uv run pytest -v --color=yes -ra --durations=15 ${{ matrix.pytest_args }}
