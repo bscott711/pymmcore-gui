@@ -65,12 +65,6 @@ jobs:
         with:
           qt: true
 
-      # pygfx (the alignment overlay, the previews) needs a Vulkan device; the Linux runner
-      # has none, so give wgpu the software one (lavapipe).
-      - name: Software Vulkan
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y mesa-vulkan-drivers libvulkan1
-
       # Without the `plugins` extra (peach-pit-plugin is private), uv does not need
       # ../peach-pit-plugin to exist.
       - name: Install

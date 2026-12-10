@@ -43,10 +43,26 @@ REQUIRE_MM = os.environ.get("PMM_REQUIRE_MM", "") not in ("", "0")
 NO_MM_REASON = "needs a Micro-Manager install (mmcore install --test-adapters)"
 
 
+def _gpu_device_available() -> bool:
+    """True if wgpu can open a device (pygfx previews and the alignment overlay)."""
+    try:
+        import wgpu
+
+        wgpu.utils.get_default_device()
+    except Exception:
+        return False
+    return True
+
+
 def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line(
         "markers",
         "requires_mm: test needs a Micro-Manager install; skipped without one",
+    )
+    config.addinivalue_line(
+        "markers",
+        "requires_gpu: test renders with pygfx and needs a wgpu device; skipped "
+        "without one (the Linux CI runner has none)",
     )
     if REQUIRE_MM and not HAS_MM:
         raise pytest.UsageError(
@@ -55,11 +71,15 @@ def pytest_configure(config: pytest.Config) -> None:
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    if HAS_MM:
-        return
-    skip = pytest.mark.skip(reason=NO_MM_REASON)
-    for item in items:
-        if item.get_closest_marker("requires_mm") is not None:
+    if not HAS_MM:
+        skip = pytest.mark.skip(reason=NO_MM_REASON)
+        for item in items:
+            if item.get_closest_marker("requires_mm") is not None:
+                item.add_marker(skip)
+    gpu_items = [i for i in items if i.get_closest_marker("requires_gpu")]
+    if gpu_items and not _gpu_device_available():
+        skip = pytest.mark.skip(reason="needs a wgpu (GPU or software Vulkan) device")
+        for item in gpu_items:
             item.add_marker(skip)
 
 

@@ -7,6 +7,7 @@ import pytest
 
 from pymmcore_gui.widgets.camera_alignment._overlay_canvas import OverlayCanvas
 
+pytestmark = pytest.mark.requires_gpu
 if TYPE_CHECKING:
     from pytestqt.qtbot import QtBot
 

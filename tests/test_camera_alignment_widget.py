@@ -17,6 +17,7 @@ from pymmcore_gui.widgets.camera_alignment import (
 )
 from pymmcore_gui.widgets.camera_alignment._layers import MODE_CAMERAS, MODE_REGIONS
 
+pytestmark = pytest.mark.requires_gpu
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
