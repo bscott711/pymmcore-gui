@@ -49,6 +49,12 @@ def _strobe_reset(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     yield
 
 
+@pytest.fixture(autouse=True)
+def _plogic_wiring(settings: Any) -> None:
+    """These tests cover the PLogic wiring; the direct wiring has its own below."""
+    settings.epi.strobe.wiring = "plogic"
+
+
 @pytest.fixture
 def notices(monkeypatch: pytest.MonkeyPatch) -> list[BaseException]:
     seen: list[BaseException] = []
@@ -249,3 +255,57 @@ def test_a_failed_dark_write_between_events_is_one_notice_and_the_run_goes_on(
     assert len(notices) == 1 and "TGLED percents" in str(notices[0])
     assert notices[0].persistent_notice is True  # type: ignore[attr-defined]
     bench.assert_dark_and_restored()  # teardown still zeroed the percents
+
+
+# ------------------------------------------------------------- direct wiring
+
+
+def _plogic_cmds(tiger: TigerFake) -> list[str]:
+    """Every command that reached the PLogic (its address prefix or the pointer)."""
+    return [c for c in tiger.commands if c.startswith(("36", "M E="))]
+
+
+def test_a_direct_strobed_run_sends_no_plogic_and_times_the_orca(bench: Bench) -> None:
+    s = SettingsV1.instance().epi
+    s.strobe.enabled = True
+    s.strobe.wiring = "direct"
+    s.leds[0].percent = 30
+    s.leds[1].percent = 45
+    summary, frames = _run(EpiMDAEngine(bench.rig.core), _two_channel_seq(loops=2))
+    assert len(frames) == 4
+    assert _plogic_cmds(bench.tiger) == []  # nothing for the PLogic, ever
+    assert [a["ttl"] for a in bench.at_arm] == [22] * 4
+    assert [a["kind"] for a in bench.at_arm] == ["PROGRAMABLE"] * 4
+    assert bench.tiger.commands.count("37TTL X=22") == 1
+    assert len(bench.orca.writes) == 2  # program, then restore
+    program = dict(bench.orca.writes[0])
+    assert program["OUTPUT TRIGGER PERIOD[0]"] == "1"  # the width
+    assert program["OUTPUT TRIGGER DELAY[0]"] == "4.6"  # (10.2 - 1) / 2
+    bench.assert_dark_and_restored()
+    applied = summary["extra"]["epi"]["strobe"]
+    assert applied["wiring"] == "direct" and applied["ttl_mode"] == 22
+    assert applied["orca_delay_ms"] == 4.6 and applied["orca_period_ms"] == 1.0
+    for key in ("plogic_cells", "plogic_bnc_in", "plogic_bnc_out", "tick_ms"):
+        assert key not in applied
+    for _i, _e, meta in frames:
+        assert meta["extra"]["epi"]["strobe"]["wiring"] == "direct"
+
+
+def test_a_direct_run_rewrites_the_orca_delay_when_the_exposure_changes(
+    bench: Bench,
+) -> None:
+    s = SettingsV1.instance().epi.strobe
+    s.enabled, s.wiring = True, "direct"
+    _summary, frames = _run(
+        EpiMDAEngine(bench.rig.core), _two_channel_seq(loops=1, exposures=(20, 12))
+    )
+    delays = [m["extra"]["epi"]["strobe"]["delay_ms"] for _i, _e, m in frames]
+    assert delays == [4.6, 0.6]  # window 10.2 ms, then 2.2 ms
+    # program, one re-timing (delay and period only), restore
+    assert len(bench.orca.writes) == 3
+    assert dict(bench.orca.writes[1]) == {
+        "OUTPUT TRIGGER DELAY[0]": "0.6",
+        "OUTPUT TRIGGER PERIOD[0]": "1",
+    }
+    assert _plogic_cmds(bench.tiger) == []
+    bench.assert_dark_and_restored()

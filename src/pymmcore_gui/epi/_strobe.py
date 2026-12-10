@@ -1,6 +1,17 @@
 """Stroboscopic EPI illumination: a hardware-timed LED pulse inside an Orca exposure.
 
-The chain (all on this rig, see ``docs/epi_mode.md`` for the cabling)::
+Two wirings (``settings.epi.strobe.wiring``, see ``docs/epi_mode.md`` for the
+cabling). **Direct** (the default)::
+
+    Orca programmable output n (TIMING 1)  --BNC-->  TGLED TTL IN
+
+The Orca's output does both timing jobs: ``OUTPUT TRIGGER DELAY[n]`` places the
+pulse inside the all-rows window and ``OUTPUT TRIGGER PERIOD[n]`` is its width
+(TGLED firmware 3.30+, ``TTL X=22``: the LED follows TTL IN). On firmware 3.14 to
+3.29 (``TTL X=20``) the Orca gives the delay and a short edge pulse and the card's
+``RT Y`` (whole ms) is the width. No PLogic command is sent in this wiring.
+
+**PLogic** (needs two free PLogic BNCs)::
 
     Orca programmable output n  --SMA->BNC-->  PLogic BNC2 (input, address 34)
         PLogic cell 6: delay (NRT)  ->  cell 7: one-shot (NRT, ``width_ms``)
@@ -14,11 +25,11 @@ rising edge (``TTL X=20``, older firmware, 1 ms resolution).
 
 Nothing here is used unless ``settings.epi.strobe.enabled`` is on. A
 :class:`StrobeSession` programs the three devices, and :meth:`StrobeSession.stop`
-puts every one of them back (TGLED percents to 0, then ``TTL X=0``; the PLogic
-cells cleared and BNC2/BNC4 returned to what they were; the Orca output returned
-to its previous kind). The programming is never saved to the cards (no ``SS Z``),
-so a power cycle also clears it. OPM's PLogic cells 9-12 and BNCs 1, 3, 5-8 are
-never touched.
+puts every one of them back (TGLED percents to 0, then ``TTL X=0``; with PLogic
+wiring the cells cleared and BNC2/BNC4 returned to what they were; the Orca output
+returned to its previous values). The programming is never saved to the cards (no
+``SS Z``), so a power cycle also clears it. OPM's PLogic cells 9-12 and BNCs 1, 3,
+5-8 are never touched, and in direct wiring no PLogic command is sent at all.
 """
 
 from __future__ import annotations
@@ -31,7 +42,12 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
 from pymmcore_gui import _exceptions
-from pymmcore_gui._settings import STROBE_TICK_MS, SettingsV1
+from pymmcore_gui._settings import (
+    STROBE_DIRECT_RESOLUTION_MS,
+    STROBE_TICK_MS,
+    SettingsV1,
+    round_strobe_ms,
+)
 from pymmcore_gui.epi._led import resolve_led_channels
 from pymmcore_gui.epi._mode import ScopeMode, current_mode
 
@@ -75,9 +91,11 @@ TTL_TIMED = 20
 FW_FOLLOW = 3.30
 FW_TIMED = 3.14
 
-#: Orca output pulse width (ms): only its rising edge matters, but it must fall
-#: before the next frame's pulse (frame periods here are 10 ms and up).
+#: Orca output pulse width (ms) when only its rising edge matters (PLogic wiring,
+#: and direct wiring in TTL mode 20): it must fall before the next frame's pulse.
 ORCA_PULSE_MS = 1.0
+WIRING_DIRECT = "direct"
+WIRING_PLOGIC = "plogic"
 #: Hamamatsu row timing (SCAS0098E): about 9.7 us per line (ScanMode 2, fast) and
 #: 30 us (ScanMode 1, slow / low noise). The sensor reads from the middle outwards,
 #: so the readout spans about half the rows.
@@ -144,19 +162,57 @@ def window_ms(exposure_ms: float, readout_ms: float) -> float:
     return max(0.0, exposure_ms - readout_ms)
 
 
-def centred_delay_ms(window: float, width_ms: float) -> float | None:
-    """Delay centring a pulse of *width_ms* in *window*; ``None`` if it does not fit."""
+def step_ms(wiring: str) -> float:
+    """Resolution of the strobe times: a PLogic tick, or the Orca's 0.01 ms."""
+    return STROBE_TICK_MS if wiring == WIRING_PLOGIC else STROBE_DIRECT_RESOLUTION_MS
+
+
+def centred_delay_ms(
+    window: float, width_ms: float, step: float = STROBE_TICK_MS
+) -> float | None:
+    """Delay centring a pulse of *width_ms* in *window*; ``None`` if it does not fit.
+
+    Floored to *step* (a PLogic tick by default; 0.01 ms for direct wiring).
+    """
     if window < width_ms:
         return None
-    return int((window - width_ms) / 2.0 / STROBE_TICK_MS) * STROBE_TICK_MS
+    # a small epsilon keeps exact multiples (e.g. 3.25 / 0.25) from flooring down
+    return round(int((window - width_ms) / 2.0 / step + 1e-9) * step, 6)
 
 
-def window_warning(window: float, delay_ms: float, width_ms: float) -> str | None:
+def edge_pulse_ms(exposure_ms: float, readout_ms: float) -> float:
+    """Orca output width when only its rising edge matters: short, below the frame.
+
+    One millisecond, or half the frame period (the longer of exposure and readout)
+    when that is shorter, so the output always falls before the next frame's edge.
+    """
+    frame = max(exposure_ms, readout_ms)
+    return round(max(STROBE_DIRECT_RESOLUTION_MS, min(ORCA_PULSE_MS, frame / 2.0)), 2)
+
+
+def frame_warning(
+    exposure_ms: float, readout_ms: float, delay_ms: float, pulse_ms: float
+) -> str | None:
+    """A warning when delay + pulse do not fit before the next frame's trigger."""
+    frame = max(exposure_ms, readout_ms)
+    if frame > 0 and delay_ms + pulse_ms >= frame:
+        return (
+            f"The Orca output (delay {delay_ms:g} ms + pulse {pulse_ms:g} ms) does not "
+            f"fit in the frame period (about {frame:g} ms): the next frame's pulse "
+            "can be lost."
+        )
+    return None
+
+
+def window_warning(
+    window: float, delay_ms: float, width_ms: float, *, plogic: bool = True
+) -> str | None:
     """A warning (never a refusal) when the pulse is not inside the window.
 
     The PLogic and the LED add a small delay of their own (one to two 0.25 ms
     evaluation cycles per cell, plus the LED's rise), so a pulse that ends within
-    about 0.5 ms of the window's end can spill into the rows' readout.
+    about 0.5 ms of the window's end can spill into the rows' readout. With direct
+    wiring only the LED's own rise and the Orca output's timing remain.
     """
     if window <= 0:
         return (
@@ -171,9 +227,14 @@ def window_warning(window: float, delay_ms: float, width_ms: float) -> str | Non
             f"({window:.2f} ms): rows are lit unevenly (banding)."
         )
     if end > window - 0.5:
+        cause = (
+            "the card's own delay (0.25 to 1 ms)"
+            if plogic
+            else "the LED's own rise time"
+        )
         return (
             f"The pulse ends {window - end:.2f} ms before the all-rows window does; "
-            "the card's own delay (0.25 to 1 ms) may push it outside."
+            f"{cause} may push it outside."
         )
     return None
 
@@ -240,6 +301,46 @@ class StrobePlan:
     readout_source: str
     note: str = ""
     warning: str | None = None
+    wiring: str = WIRING_DIRECT
+    orca_period_ms: float = ORCA_PULSE_MS
+    """Direct wiring: the Orca's ``OUTPUT TRIGGER PERIOD`` as applied (the pulse
+    width in TTL mode 22, a short edge pulse in mode 20). Unused with PLogic."""
+
+    @property
+    def direct(self) -> bool:
+        """Whether the Orca drives the TGLED directly (no PLogic)."""
+        return self.wiring != WIRING_PLOGIC
+
+    @property
+    def step_ms(self) -> float:
+        """Resolution of this plan's times."""
+        return step_ms(self.wiring)
+
+    def _update_timing(self) -> None:
+        """Refresh the Orca pulse and the warning for the current delay and exposure."""
+        warnings: list[str] = []
+        if self.direct:
+            self.orca_period_ms = (
+                self.width_ms
+                if self.ttl_mode == TTL_FOLLOW
+                else edge_pulse_ms(self.exposure_ms, self.readout_ms)
+            )
+            if (
+                frame := frame_warning(
+                    self.exposure_ms,
+                    self.readout_ms,
+                    self.delay_ms,
+                    self.orca_period_ms,
+                )
+            ) is not None:
+                warnings.append(frame)
+        if (
+            win := window_warning(
+                self.window_ms, self.delay_ms, self.width_ms, plogic=not self.direct
+            )
+        ) is not None:
+            warnings.append(win)
+        self.warning = " ".join(warnings) or None
 
     @property
     def window_ms(self) -> float:
@@ -249,17 +350,24 @@ class StrobePlan:
     def retime(self, exposure_ms: float) -> bool:
         """Recompute for a new exposure; return whether the programmed delay changed."""
         self.exposure_ms = exposure_ms
-        old = self.delay_ms
+        old, old_period = self.delay_ms, self.orca_period_ms
         if self.auto_delay:
-            centred = centred_delay_ms(self.window_ms, self.width_ms)
+            centred = centred_delay_ms(self.window_ms, self.width_ms, self.step_ms)
             if centred is not None:
                 self.delay_ms = centred
-        self.warning = window_warning(self.window_ms, self.delay_ms, self.width_ms)
+        self._update_timing()
+        if self.direct:
+            return old != self.delay_ms or old_period != self.orca_period_ms
         return ticks(old) != ticks(self.delay_ms)
 
     def metadata(self) -> dict[str, Any]:
-        """The settings actually applied, as plain JSON-friendly values."""
-        return {
+        """The settings actually applied, as plain JSON-friendly values.
+
+        The PLogic cells, BNCs and tick appear only with PLogic wiring; direct
+        wiring records the Orca's delay and period instead.
+        """
+        out: dict[str, Any] = {
+            "wiring": self.wiring,
             "width_ms": self.width_ms,
             "requested_width_ms": self.requested_width_ms,
             "delay_ms": self.delay_ms,
@@ -271,12 +379,18 @@ class StrobePlan:
             "readout_ms": self.readout_ms,
             "readout_source": self.readout_source,
             "window_ms": self.window_ms,
-            "plogic_cells": [CELL_DELAY, CELL_WIDTH],
-            "plogic_bnc_in": BNC_IN_ADDR - 32,
-            "plogic_bnc_out": BNC_OUT_ADDR - 32,
-            "tick_ms": STROBE_TICK_MS,
-            "warning": self.warning,
         }
+        if self.direct:
+            out["orca_delay_ms"] = self.delay_ms
+            out["orca_period_ms"] = self.orca_period_ms
+            out["resolution_ms"] = STROBE_DIRECT_RESOLUTION_MS
+        else:
+            out["plogic_cells"] = [CELL_DELAY, CELL_WIDTH]
+            out["plogic_bnc_in"] = BNC_IN_ADDR - 32
+            out["plogic_bnc_out"] = BNC_OUT_ADDR - 32
+            out["tick_ms"] = STROBE_TICK_MS
+        out["warning"] = self.warning
+        return out
 
 
 def make_plan(
@@ -295,12 +409,20 @@ def make_plan(
     StrobeUnavailable
         The TGLED firmware cannot do a TTL pulse.
     """
-    mode, width, note = ttl_plan(firmware, settings.width_ms)
-    delay = settings.delay_ms
+    wiring = settings.wiring
+    step = step_ms(wiring)
+    # The settings are rounded for the wiring they were saved with; round again
+    # for this one (a PLogic pulse is never shorter than one tick).
+    width_in = max(step, round_strobe_ms(settings.width_ms, wiring))
+    mode, width, note = ttl_plan(firmware, width_in)
+    delay = round_strobe_ms(settings.delay_ms, wiring)
     window = window_ms(exposure_ms, readout_ms)
-    if settings.auto_delay and (centred := centred_delay_ms(window, width)) is not None:
+    if (
+        settings.auto_delay
+        and (centred := centred_delay_ms(window, width, step)) is not None
+    ):
         delay = centred
-    return StrobePlan(
+    plan = StrobePlan(
         channel=channel,
         width_ms=width,
         requested_width_ms=settings.width_ms,
@@ -313,8 +435,10 @@ def make_plan(
         readout_ms=readout_ms,
         readout_source=readout_source,
         note=note,
-        warning=window_warning(window, delay, width),
+        wiring=wiring,
     )
+    plan._update_timing()
+    return plan
 
 
 # ----------------------------------------------------------- Tiger serial
@@ -428,10 +552,22 @@ class OrcaProgram:
     restore: list[tuple[str, str]]
 
 
+def _ms_text(value: float) -> str:
+    """A time for an Orca property: ms rounded to 0.01, no trailing zeros."""
+    return f"{round(value, 2):g}"
+
+
 def plan_orca_output(
-    current: dict[str, tuple[str, tuple[str, ...]]], n: int
+    current: dict[str, tuple[str, tuple[str, ...]]],
+    n: int,
+    *,
+    delay_ms: float = 0.0,
+    period_ms: float = ORCA_PULSE_MS,
 ) -> OrcaProgram:
     """Work out the Orca writes (programmable output, positive, ms) and their undo.
+
+    *delay_ms* and *period_ms* are the output's delay (after the source event) and
+    pulse width; the defaults (no delay, 1 ms) are the PLogic wiring's edge.
 
     Raises
     ------
@@ -465,8 +601,8 @@ def plan_orca_output(
         program.append((source, src))
     program += [
         (names["polarity"], pol),
-        (names["delay"], "0"),
-        (names["period"], f"{ORCA_PULSE_MS:g}"),
+        (names["delay"], _ms_text(delay_ms)),
+        (names["period"], _ms_text(period_ms)),
         (names["kind"], kind),
     ]
     restore_keys = ["delay_units", "period_units"]
@@ -609,24 +745,34 @@ class StrobeSession:
             raise StrobeUnavailable(
                 f"The Tiger comm hub {self.hub_label!r} is not loaded."
             )
+        plan = self.plan
+        if plan.direct and self.orca is None:
+            raise StrobeUnavailable(
+                "Direct strobe wiring needs the Orca: its output times the pulse."
+            )
         orca_program: OrcaProgram | None = None
         if self.orca is not None:
-            props = self.orca.read_orca_properties(
-                orca_read_names(self.plan.orca_output)
-            )
-            orca_program = plan_orca_output(props, self.plan.orca_output)
+            props = self.orca.read_orca_properties(orca_read_names(plan.orca_output))
             # The worker is idle now: the camera's own readout time beats an estimate.
-            self.plan.readout_ms, self.plan.readout_source = readout_from_props(
-                props, self.rows
+            plan.readout_ms, plan.readout_source = readout_from_props(props, self.rows)
+            plan.retime(plan.exposure_ms)
+            orca_program = plan_orca_output(
+                props,
+                plan.orca_output,
+                **(
+                    {"delay_ms": plan.delay_ms, "period_ms": plan.orca_period_ms}
+                    if plan.direct
+                    else {}
+                ),
             )
-            self.plan.retime(self.plan.exposure_ms)
         global _active
         if _active is not None and _active is not self:
             _active.stop("a new strobe run started")
         _active = self
         try:
             with self._link.every_command():
-                self._program_plogic()
+                if not self.plan.direct:
+                    self._program_plogic()
                 # LED percents to 0 first, then TTL mode (which starts dark), then the
                 # chosen channel's percent in select_led.
                 self._leds_dirty = True
@@ -659,8 +805,23 @@ class StrobeSession:
     def set_exposure(self, exposure_ms: float) -> None:
         """Re-time the pulse for a new exposure (auto delay only)."""
         if self.plan.retime(exposure_ms):
+            if self.plan.direct:
+                self._write_orca_timing()
+                return
             with self._link.every_command():
                 self._program_cells()
+
+    def _write_orca_timing(self) -> None:
+        """Direct wiring: put the re-timed delay and period on the Orca's output."""
+        if self.orca is None:
+            return
+        names = orca_property_names(self.plan.orca_output)
+        self.orca.write_orca_properties(
+            [
+                (names["delay"], _ms_text(self.plan.delay_ms)),
+                (names["period"], _ms_text(self.plan.orca_period_ms)),
+            ]
+        )
 
     # ---- stop
 
@@ -761,11 +922,15 @@ def report_strobe_not_restored(parts: Sequence[str], context: str) -> None:
     """Tell the user, in a notice that stays, which strobe parts are still set."""
     if not parts:
         return
+    plogic = (
+        "PLogic cells 6-7 and BNC2/BNC4 may stay programmed, "
+        if any("PLogic" in p for p in parts)
+        else ""
+    )
     err = StrobeNotRestoredError(
         f"Could not undo the strobe ({context}): {', '.join(parts)}. The TGLED may "
-        "still be in TTL mode, PLogic cells 6-7 and BNC2/BNC4 may stay programmed, or "
-        "the Orca output may stay on programmable. Press 'All off' in the LED panel to "
-        "retry, then check the TGLED card."
+        f"still be in TTL mode, {plogic}or the Orca output may stay on programmable. "
+        "Press 'All off' in the LED panel to retry, then check the TGLED card."
     )
     _exceptions.report_background_exception(err, "EPI strobe")
 
