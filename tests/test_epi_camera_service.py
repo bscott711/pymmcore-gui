@@ -922,3 +922,391 @@ def test_the_orca_service_is_not_shut_down_by_a_reload_but_is_at_close(
     gui.close()
     assert shutdowns == ["epi"]
     assert get_epi_service() is None
+
+
+# ------------------------------------------- handoff 3: refusals and notices
+
+
+@pytest.fixture
+def notices(monkeypatch: pytest.MonkeyPatch) -> list[tuple[BaseException, str]]:
+    """Capture what ``report_background_exception`` is asked to show."""
+    seen: list[tuple[BaseException, str]] = []
+    monkeypatch.setattr(
+        "pymmcore_gui._exceptions.report_background_exception",
+        lambda exc, context="", **_k: seen.append((exc, context)),
+    )
+    return seen
+
+
+class _CloseFailsCore(_Core):
+    """Opening works; closing the named LED raises (a serial error on the close)."""
+
+    def __init__(self, bad: str = "LED:L:37:1") -> None:
+        super().__init__()
+        self.bad = bad
+
+    def setShutterOpen(self, label: str, state: bool) -> None:
+        if label == self.bad and state is False:
+            self.calls.append(("setShutterOpen", label, state))
+            raise RuntimeError("serial error on close")
+        super().setShutterOpen(label, state)
+
+
+def _epi_setup_with_core(
+    monkeypatch: pytest.MonkeyPatch,
+    core: _Core,
+    state: CameraWorkerServiceState = IDLE,
+) -> tuple[_Svc, SimpleNamespace, SimpleNamespace]:
+    svc = _Svc(core, state)
+    monkeypatch.setattr(_camera_service, "_epi_service", svc)
+    set_active_controller(_EpiCtrl())
+    window = SimpleNamespace(nm=MagicMock())
+    action = SimpleNamespace(mmc=core, setChecked=MagicMock(), parent=lambda: window)
+    return svc, action, window
+
+
+def test_a_failed_led_close_after_snap_is_a_sticky_notice(
+    monkeypatch: pytest.MonkeyPatch, notices: list[tuple[BaseException, str]]
+) -> None:
+    core = _CloseFailsCore()
+    _svc, action, _window = _epi_setup_with_core(monkeypatch, core)
+    snap_image(action, False)  # type: ignore[arg-type]
+    assert core.open["LED:L:37:1"] is True  # the LED really is still lit
+    assert ("snap",) in core.calls  # the snap itself went through
+    assert len(notices) == 1
+    exc = notices[0][0]
+    assert getattr(exc, "persistent_notice", False) is True
+    assert "LED:L:37:1" in str(exc)
+
+
+def test_a_failed_led_close_when_live_stops_is_a_sticky_notice(
+    monkeypatch: pytest.MonkeyPatch, notices: list[tuple[BaseException, str]]
+) -> None:
+    core = _CloseFailsCore()
+    _svc, action, _window = _epi_setup_with_core(monkeypatch, core)
+    toggle_live(action, True)  # type: ignore[arg-type]
+    assert notices == []
+    toggle_live(action, False)  # type: ignore[arg-type]
+    assert core.open["LED:L:37:1"] is True
+    assert len(notices) == 1
+    assert "LED:L:37:1" in str(notices[0][0])
+
+
+def test_a_close_that_works_gives_no_notice(
+    monkeypatch: pytest.MonkeyPatch, notices: list[tuple[BaseException, str]]
+) -> None:
+    core = _Core()
+    _svc, action, _window = _epi_setup_with_core(monkeypatch, core)
+    snap_image(action, False)  # type: ignore[arg-type]
+    toggle_live(action, True)  # type: ignore[arg-type]
+    toggle_live(action, False)  # type: ignore[arg-type]
+    assert notices == []
+
+
+class _MdaState:
+    """A runner as Snap/Live see it: ``is_running()`` and the phase."""
+
+    def __init__(self, *, running: bool, phase: str) -> None:
+        from pymmcore_plus.mda import RunState
+
+        self._running = running
+        self.status = SimpleNamespace(phase=RunState(phase))
+
+    def is_running(self) -> bool:
+        return self._running
+
+
+def _set_runner(core: _Core, *, running: bool, phase: str) -> None:
+    core.mda = _MdaState(running=running, phase=phase)  # type: ignore[assignment]
+
+
+@pytest.mark.parametrize(
+    ("running", "phase"),
+    [
+        (True, "preparing"),  # Run clicked, setup_sequence under way
+        (False, "finishing"),  # is_running() is already False in teardown_sequence
+    ],
+)
+def test_snap_is_refused_while_the_runner_is_not_idle(
+    monkeypatch: pytest.MonkeyPatch, running: bool, phase: str
+) -> None:
+    core, svc, action, window = _epi_setup(monkeypatch)  # the service is still IDLE
+    _set_runner(core, running=running, phase=phase)
+    snap_image(action, False)  # type: ignore[arg-type]
+    assert _writes(core) == []  # no LED write, no snap
+    assert svc.state is IDLE
+    assert "MDA" in window.nm.show_warning_message.call_args.args[0]
+
+
+@pytest.mark.parametrize(
+    ("running", "phase"), [(True, "preparing"), (False, "finishing")]
+)
+def test_live_is_refused_while_the_runner_is_not_idle(
+    monkeypatch: pytest.MonkeyPatch, running: bool, phase: str
+) -> None:
+    core, svc, action, window = _epi_setup(monkeypatch)
+    _set_runner(core, running=running, phase=phase)
+    toggle_live(action, True)  # type: ignore[arg-type]
+    assert _writes(core) == []
+    assert svc.state is IDLE
+    action.setChecked.assert_called_once_with(False)
+    assert "MDA" in window.nm.show_warning_message.call_args.args[0]
+
+
+def test_snap_while_live_and_the_runner_starts_leaves_live_alone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core, svc, action, _window = _epi_setup(monkeypatch)
+    toggle_live(action, True)  # type: ignore[arg-type]
+    del core.calls[:]
+    _set_runner(core, running=True, phase="preparing")
+    snap_image(action, False)  # type: ignore[arg-type]
+    assert _writes(core) == []  # Live and its LED were not touched
+    assert svc.state is LIVE
+
+
+def test_the_crispy_snap_is_refused_while_the_runner_is_not_idle(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core, _svc, _action, _window = _epi_setup(monkeypatch)
+    _set_runner(core, running=True, phase="preparing")
+    with pytest.raises(EpiModeRefusal, match="MDA"):
+        _crisp_widget.snap_for_crispy(core)  # type: ignore[arg-type]
+    assert _writes(core) == []
+
+
+def test_stopping_live_is_still_allowed_while_the_runner_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core, svc, action, _window = _epi_setup(monkeypatch)
+    toggle_live(action, True)  # type: ignore[arg-type]
+    _set_runner(core, running=True, phase="preparing")
+    toggle_live(action, False)  # type: ignore[arg-type]
+    assert svc.state is IDLE
+    assert core.open["LED:L:37:1"] is False
+
+
+# ----------------------------------------- the Orca worker: spawn failure
+
+
+class _FakeSignal:
+    def __init__(self) -> None:
+        self.slots: list[Any] = []
+
+    def connect(self, slot: Any, *_a: Any) -> None:
+        self.slots.append(slot)
+
+
+class _SyncWorker:
+    """``create_worker`` stand-in: runs the function at once, then the slots."""
+
+    def __init__(self, fn: Any) -> None:
+        self.returned = _FakeSignal()
+        self.errored = _FakeSignal()
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            result = self._fn()
+        except BaseException as exc:
+            for slot in self.errored.slots:
+                slot(exc)
+        else:
+            for slot in self.returned.slots:
+                slot(result)
+
+
+def _run_real_spawn(
+    monkeypatch: pytest.MonkeyPatch, svc: EpiCameraWorkerService, pool: Any
+) -> None:
+    """Run the real ``spawn_async`` (the autouse fixture replaces it) synchronously."""
+    from pymmcore_gui.asi_z_stack import camera_worker_service as cws
+
+    workers: list[_SyncWorker] = []
+
+    def _create_worker(fn: Any, **_k: Any) -> _SyncWorker:
+        workers.append(_SyncWorker(fn))
+        return workers[-1]
+
+    monkeypatch.setattr(cws, "create_worker", _create_worker)
+    monkeypatch.setattr(cws, "CameraWorkerPool", lambda _workers: pool)
+    monkeypatch.setattr(svc, "_build_worker_handle", lambda label: MagicMock())
+    CameraWorkerService.spawn_async(svc)
+    workers[0].run()
+
+
+def test_a_failed_orca_spawn_is_a_sticky_notice_and_stops_the_half_started_worker(
+    monkeypatch: pytest.MonkeyPatch,
+    owner: QObject,
+    notices: list[tuple[BaseException, str]],
+) -> None:
+    svc = EpiCameraWorkerService(owner)
+    svc.begin(_camera())  # SPAWNING (spawn_async is the fixture's no-op)
+    pool = MagicMock()
+    pool.spawn_all.side_effect = TimeoutError("no ReadyMsg within 30 s")
+    _run_real_spawn(monkeypatch, svc, pool)
+
+    assert svc.state is CameraWorkerServiceState.INACTIVE
+    pool.shutdown_all.assert_called_once()  # a still-living worker would hold the Orca
+    assert len(notices) == 1
+    exc, _ctx = notices[0]
+    assert getattr(exc, "persistent_notice", False) is True
+    assert "no ReadyMsg" in str(exc)
+    assert "enter it again" in str(exc)
+
+
+def test_a_good_orca_spawn_gives_no_notice(
+    monkeypatch: pytest.MonkeyPatch,
+    owner: QObject,
+    notices: list[tuple[BaseException, str]],
+) -> None:
+    svc = EpiCameraWorkerService(owner)
+    svc.begin(_camera())
+    pool = MagicMock()
+    monkeypatch.setattr(svc, "_health_timer", MagicMock())
+    _run_real_spawn(monkeypatch, svc, pool)
+    assert svc.state is IDLE
+    assert notices == []
+    pool.shutdown_all.assert_not_called()
+
+
+def test_the_opm_service_still_only_logs_a_failed_spawn(
+    monkeypatch: pytest.MonkeyPatch, notices: list[tuple[BaseException, str]]
+) -> None:
+    """OPM behaviour is unchanged: no notice and no pool shutdown on a failed spawn."""
+    opm = _service(_FakePool())
+    opm._snapshot = SimpleNamespace(camera_labels=("Camera-1",))  # type: ignore[assignment]
+    opm._mmc = None
+    pool = MagicMock()
+    pool.spawn_all.side_effect = TimeoutError("boom")
+    _run_real_spawn(monkeypatch, opm, pool)
+    assert opm.state is CameraWorkerServiceState.INACTIVE
+    assert notices == []
+    pool.shutdown_all.assert_not_called()
+
+
+def test_an_inactive_orca_says_to_leave_and_re_enter_epi(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core, _svc, action, window = _epi_setup(
+        monkeypatch, state=CameraWorkerServiceState.INACTIVE
+    )
+    snap_image(action, False)  # type: ignore[arg-type]
+    message = window.nm.show_warning_message.call_args.args[0]
+    assert "failed to start" in message
+    assert "enter it again" in message
+    assert "try again shortly" not in message  # that never helps from INACTIVE
+    assert _writes(core) == []
+
+
+# ---------------------------------------------- timeouts scale with exposure
+
+
+class _TimeoutPool(_FakePool):
+    def __init__(self) -> None:
+        super().__init__()
+        self.stall_timeouts: list[float] = []
+
+    def arm_all(self, *_a: Any, **_k: Any) -> None:
+        pass
+
+    def iter_frames(self, stall_timeout_s: float = 5.0) -> Any:
+        self.stall_timeouts.append(stall_timeout_s)
+        return iter([(ORCA, 0, np.zeros((2, 2), np.uint16), {}, 0)])
+
+    def stop_and_drain(self, timeout: float = 10.0) -> None:
+        pass
+
+
+def test_orca_snap_waits_for_the_exposure(owner: QObject) -> None:
+    pool = _TimeoutPool()
+    svc = _idle_service(owner, pool)
+    svc.last_known_exposure_ms = 8000.0
+    svc.snap()
+    assert pool.stall_timeouts == [pytest.approx(13.0)]  # 5 s guard + 8 s exposure
+    svc.last_known_exposure_ms = 10.0
+    svc.snap()
+    assert pool.stall_timeouts[-1] == pytest.approx(5.01)
+    svc.snap(timeout=2.0)  # an explicit timeout is kept
+    assert pool.stall_timeouts[-1] == 2.0
+
+
+def test_orca_live_stall_guard_waits_for_the_exposure(owner: QObject) -> None:
+    svc = _idle_service(owner, _FakePool())
+    svc.last_known_exposure_ms = 20000.0
+    assert svc._live_stall_timeout_s() == pytest.approx(25.0)
+
+
+def test_the_opm_live_stall_guard_is_still_five_seconds() -> None:
+    svc = _service(_FakePool())
+    svc.last_known_exposure_ms = 20000.0
+    assert svc._live_stall_timeout_s() == 5.0
+
+
+# ----------------------------------- a config load from EPI stops Orca Live
+
+
+def test_a_config_load_from_epi_stops_orca_live_and_its_led(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core, svc, action, _window = _epi_setup(monkeypatch)
+    _set_runner(core, running=False, phase="idle")
+    toggle_live(action, True)  # type: ignore[arg-type]
+    assert svc.state is LIVE
+    assert core.open["LED:L:37:1"] is True
+
+    ctrl = ModeController(core)  # type: ignore[arg-type]
+    ctrl._mode = ScopeMode.EPI
+    ctrl.epi_service_peek = lambda: svc
+    ctrl.force_opm()  # what _prepare_for_reload / a config load calls
+
+    assert ctrl.mode is ScopeMode.OPM
+    assert ("stop_live",) in core.calls
+    assert svc.state is IDLE
+    assert core.open["LED:L:37:1"] is False
+    assert _camera_service._live_led is None
+
+
+def test_force_opm_without_live_does_not_stop_anything(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core, svc, _action, _window = _epi_setup(monkeypatch)
+    _set_runner(core, running=False, phase="idle")
+    ctrl = ModeController(core)  # type: ignore[arg-type]
+    ctrl._mode = ScopeMode.EPI
+    ctrl.epi_service_peek = lambda: svc
+    ctrl.force_opm()
+    assert ("stop_live",) not in core.calls
+    assert ctrl.mode is ScopeMode.OPM
+
+
+# ----------------------- the mode switch uses the runner phase, not is_running
+
+
+def test_the_mode_switch_is_refused_while_the_runner_is_finishing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core, _svc, _action, _window = _epi_setup(monkeypatch)
+    # teardown_sequence runs here: is_running() is already False, the phase is not
+    _set_runner(core, running=False, phase="finishing")
+    ctrl = ModeController(core)  # type: ignore[arg-type]
+    ctrl._mode = ScopeMode.EPI
+    ctrl.epi_service_peek = lambda: None
+    reason = ctrl.request_mode(ScopeMode.OPM)
+    assert reason is not None
+    assert "Stop the running acquisition" in reason
+    assert ctrl.mode is ScopeMode.EPI
+    assert not [c for c in core.calls if c[0] == "setShutterOpen"]  # LEDs untouched
+
+
+def test_a_forced_switch_waits_while_the_runner_is_finishing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    core, svc, _action, _window = _epi_setup(monkeypatch)
+    _set_runner(core, running=False, phase="finishing")
+    ctrl = ModeController(core)  # type: ignore[arg-type]
+    ctrl._mode = ScopeMode.EPI
+    ctrl.epi_service_peek = lambda: svc
+    ctrl.force_opm()
+    assert ctrl.mode is ScopeMode.EPI
+    assert not [c for c in core.calls if c[0] == "setShutterOpen"]

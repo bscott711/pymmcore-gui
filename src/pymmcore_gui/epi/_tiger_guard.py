@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from pymmcore_gui.epi._led import all_leds_off, resolve_led_channels
+from pymmcore_gui.epi._mode import mda_in_progress
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -191,7 +192,7 @@ def check_preconditions(
     from pymmcore_gui.asi_z_stack.camera_worker_service import CameraWorkerService
 
     try:
-        if mmc.mda.is_running():
+        if mda_in_progress(mmc):
             return "Stop the running acquisition before changing mode."
     except Exception as exc:
         return f"Could not check for a running acquisition: {exc}"
@@ -257,7 +258,7 @@ def enter_epi(
                 mmc.setChannelGroup(EPI_CHANNEL_GROUP)
         else:
             logger.info("No %r config group; leaving ChannelGroup", EPI_CHANNEL_GROUP)
-        all_leds_off(mmc, card)
+        all_leds_off(mmc, card, report="entering EPI mode")
         if service_provider is not None:
             service_provider()
         if engine_factory is not None:
@@ -386,7 +387,7 @@ def exit_epi(
 
     try:
         card = SettingsV1.instance().epi.card_address
-        all_leds_off(mmc, card)
+        all_leds_off(mmc, card, report="leaving EPI mode")
     except Exception:
         logger.exception("Could not turn the LEDs off")
     if restore_state:

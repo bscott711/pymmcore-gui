@@ -12,7 +12,7 @@ import logging
 import re
 from inspect import signature
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 import pytest
@@ -967,3 +967,196 @@ def test_the_zarr_writer_persists_extra_in_frame_meta(
     metas = [a.attrs["frame_meta"] for a in arrays if "frame_meta" in a.attrs]
     assert metas
     assert metas[0][0]["extra"]["epi"]["led_pct"] == 50
+
+
+# ------------------------------------- handoff 3: notices, dead worker, timeouts
+
+
+@pytest.fixture
+def notices(monkeypatch: pytest.MonkeyPatch) -> list[tuple[BaseException, str]]:
+    """Capture what ``report_background_exception`` is asked to show."""
+    seen: list[tuple[BaseException, str]] = []
+    monkeypatch.setattr(
+        "pymmcore_gui._exceptions.report_background_exception",
+        lambda exc, context="", **_k: seen.append((exc, context)),
+    )
+    return seen
+
+
+def _make_close_fail(rig: Rig, label: str) -> None:
+    """Opening works; closing *label* raises (a serial error on the close)."""
+    real = rig.led.setShutterOpen
+
+    def _setShutterOpen(lab: str, state: bool) -> None:
+        if lab == label and state is False:
+            rig.led.calls.append(("setShutterOpen", lab, state))
+            raise RuntimeError("serial error on close")
+        real(lab, state)
+
+    rig.core.setShutterOpen.side_effect = _setShutterOpen
+
+
+def test_a_failed_led_close_is_a_sticky_notice_and_the_run_goes_on(
+    engine: EpiMDAEngine,
+    rig: Rig,
+    notices: list[tuple[BaseException, str]],
+) -> None:
+    _make_close_fail(rig, TGLED[0])
+    _summary, frames = _run(engine, _seq(loops=3))
+    assert len(frames) == 3  # stopping the run stays the user's choice
+    assert rig.led.open[TGLED[0]] is True  # and the LED really is still lit
+    sticky = [e for e, _c in notices if getattr(e, "persistent_notice", False)]
+    assert sticky  # at least the per-run notice
+    assert all(TGLED[0] in str(e) for e in sticky)
+    # one notice for the run's three events, one more when the run ends
+    assert len(notices) == 2
+
+
+def test_a_good_run_gives_no_led_notice(
+    engine: EpiMDAEngine, notices: list[tuple[BaseException, str]]
+) -> None:
+    _summary, frames = _run(engine, _seq(loops=2))
+    assert len(frames) == 2
+    assert notices == []
+
+
+def test_a_led_that_closes_on_the_retry_gives_no_notice(
+    engine: EpiMDAEngine, rig: Rig, notices: list[tuple[BaseException, str]]
+) -> None:
+    real = rig.led.setShutterOpen
+    closes: list[str] = []
+
+    def _flaky(lab: str, state: bool) -> None:
+        if lab == TGLED[0] and state is False:
+            closes.append(lab)
+            if len(closes) == 1:
+                raise RuntimeError("serial glitch")
+        real(lab, state)
+
+    rig.core.setShutterOpen.side_effect = _flaky
+    _summary, frames = _run(engine, _seq(loops=1))
+    assert len(frames) == 1
+    assert rig.led.open[TGLED[0]] is False
+    assert notices == []
+
+
+def test_the_widget_precheck_says_so_when_the_orca_worker_is_dead(
+    rig: Rig, svc: EpiCameraWorkerService, pool: MagicMock, epi_mode: None
+) -> None:
+    pool.dead_workers.return_value = [(ORCA, -11)]
+    problem = check_epi_sequence(rig.core, _seq())
+    assert problem is not None
+    assert "restart" in problem
+    assert "dead" in problem
+    with pytest.raises(EpiSequenceRefused, match="restart") as info:
+        EpiMDAEngine(rig.core).setup_sequence(_seq())
+    assert (
+        info.value.persistent_notice is True
+    )  # a sticky dialog, not a run-thread error
+    assert rig.led_writes() == []
+
+
+def test_the_precheck_is_silent_with_a_live_worker(
+    rig: Rig, svc: EpiCameraWorkerService, epi_mode: None
+) -> None:
+    assert check_epi_sequence(rig.core, _seq()) is None
+
+
+def test_an_inactive_orca_is_refused_with_the_re_enter_message(
+    rig: Rig, svc: EpiCameraWorkerService, epi_mode: None
+) -> None:
+    svc._state = CameraWorkerServiceState.INACTIVE
+    problem = check_epi_sequence(rig.core, _seq())
+    assert problem is not None
+    assert "enter it again" in problem
+    assert "try again shortly" not in problem
+
+
+def test_the_frame_wait_grows_with_the_exposure(
+    engine: EpiMDAEngine, pool: MagicMock
+) -> None:
+    seq = _seq(
+        loops=1,
+        channels=[{"config": PRESET, "group": EPI_CHANNEL_GROUP, "exposure": 8000}],
+    )
+    _run(engine, seq)
+    assert pool.iter_frames.call_args.kwargs["stall_timeout_s"] == pytest.approx(13.0)
+
+
+def test_the_close_time_join_budget_includes_the_run_exposure(
+    engine: EpiMDAEngine, rig: Rig
+) -> None:
+    """The join budget is built from the OPM constants (flat 5 s stall guard); an
+    EPI event waits 5 s + exposure, so the budget must grow by the exposure."""
+    from types import SimpleNamespace
+
+    from pymmcore_plus.mda import RunState
+
+    from pymmcore_gui import _mmcore_shutdown
+    from pymmcore_gui._mmcore_shutdown import shutdown_mmcore
+
+    engine.setup_sequence(
+        _seq(
+            loops=1,
+            channels=[
+                {"config": PRESET, "group": EPI_CHANNEL_GROUP, "exposure": 20000}
+            ],
+        )
+    )
+    joins: list[float | None] = []
+
+    class _Thread:
+        alive = True
+
+        def join(self, timeout: float | None = None) -> None:
+            joins.append(timeout)
+            self.alive = False
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+    mmc = MagicMock()
+    mmc.mda.engine = engine
+    mmc.mda.status = SimpleNamespace(phase=RunState.ACQUIRING)
+    mmc.isSequenceRunning.return_value = False
+    with (
+        patch.object(_mmcore_shutdown, "_close_lasers", lambda: None),
+        patch.object(_mmcore_shutdown, "_close_leds", lambda m: None),
+        patch.object(_mmcore_shutdown, "_quiesce_background_reads", lambda t: None),
+        patch.object(_mmcore_shutdown, "_shutdown_epi_camera_service", lambda t: None),
+    ):
+        shutdown_mmcore(mmc, mda_thread=_Thread())  # type: ignore[arg-type]
+    assert joins[0] == pytest.approx(_mmcore_shutdown._MDA_CANCEL_TIMEOUT_S + 20.0)
+
+
+def test_the_close_time_join_budget_is_unchanged_for_the_opm_engine() -> None:
+    from types import SimpleNamespace
+
+    from pymmcore_plus.mda import RunState
+
+    from pymmcore_gui import _mmcore_shutdown
+    from pymmcore_gui._mmcore_shutdown import shutdown_mmcore
+
+    joins: list[float | None] = []
+
+    class _Thread:
+        alive = True
+
+        def join(self, timeout: float | None = None) -> None:
+            joins.append(timeout)
+            self.alive = False
+
+        def is_alive(self) -> bool:
+            return self.alive
+
+    mmc = MagicMock()
+    mmc.mda.status = SimpleNamespace(phase=RunState.ACQUIRING)
+    mmc.isSequenceRunning.return_value = False
+    with (
+        patch.object(_mmcore_shutdown, "_close_lasers", lambda: None),
+        patch.object(_mmcore_shutdown, "_close_leds", lambda m: None),
+        patch.object(_mmcore_shutdown, "_quiesce_background_reads", lambda t: None),
+        patch.object(_mmcore_shutdown, "_shutdown_epi_camera_service", lambda t: None),
+    ):
+        shutdown_mmcore(mmc, mda_thread=_Thread())  # type: ignore[arg-type]
+    assert joins[0] == _mmcore_shutdown._MDA_CANCEL_TIMEOUT_S

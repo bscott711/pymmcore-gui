@@ -250,3 +250,54 @@ def test_shutdown_order_with_an_epi_service_present() -> None:
         "quiesce",
         "unload",
     ]
+
+
+class _StoppableLiveService(_LiveService):
+    """An OPM service whose ``stop_live`` ends Live and emits the Live-ended signal."""
+
+    def stop_live(self) -> None:
+        self._calls.append(f"{self._name}.stop")
+        self.state = State.IDLE
+        self.liveStateChanged.emit(False)
+
+
+def test_a_refused_epi_entry_after_the_live_stop_still_closes_the_opm_lasers(
+    qapp: QApplication,
+    qtbot: QtBot,
+    calls: list[str],
+    mmc: MagicMock,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """EPI-26, pinned: entering EPI stops OPM Live (the preconditions) before the
+    Orca-settings check can refuse. On the branch nothing closed the Live lasers
+    then; main's laser guard does, through the Live-ended signal. If the guard
+    stopped following the OPM service in EPI mode, this fails."""
+    from pymmcore_gui.epi._camera_service import NOT_CONFIGURED
+    from pymmcore_gui.epi._mode import ModeController
+    from test_epi_led import FakeLedCore
+
+    led = FakeLedCore()
+    mmc.getLoadedDevicesOfType.side_effect = led.getLoadedDevicesOfType
+    mmc.getDeviceLibrary.side_effect = led.getDeviceLibrary
+    opm = _StoppableLiveService(calls, "opm")
+    monkeypatch.setattr(
+        camera_worker_service.CameraWorkerService, "get_active", lambda: opm
+    )
+    ctrl = ModeController(mmc)  # registers itself: mode OPM
+    ctrl.extra_preconditions.append(lambda: NOT_CONFIGURED)
+    action = _make_live_action(mmc)
+    _reload(mmc)
+
+    core_actions.toggle_live(action, True)
+    assert calls == ["open", "opm.start"]
+    assert core_actions._live_lasers_open is True
+
+    reason = ctrl.request_mode(ScopeMode.EPI)
+    assert reason == NOT_CONFIGURED  # refused after the Live stop
+    assert ctrl.mode is ScopeMode.OPM
+    assert opm.state is State.IDLE  # Live is stopped ...
+    qtbot.waitUntil(lambda: "close_all" in calls)  # ... and its lasers are closed
+    assert calls == ["open", "opm.start", "opm.stop", "close_all"]
+    assert core_actions._live_lasers_open is False
+    assert led.writes() == []  # no LED was touched on the refused entry
+    action.deleteLater()

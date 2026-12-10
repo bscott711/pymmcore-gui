@@ -490,7 +490,8 @@ def test_all_leds_off_continues_past_a_failing_device(
     with caplog.at_level(logging.ERROR, logger="pymmcore_gui"):
         all_leds_off(fake)  # type: ignore[arg-type]
     closed = [c[1] for c in fake.writes() if c[2] is False]
-    assert closed == TGLED
+    # the failing LED is tried twice (one retry), the others once, in order
+    assert closed == [TGLED[0], TGLED[1], TGLED[1], TGLED[2], TGLED[3]]
     assert any("LED:L:37:2" in r.getMessage() for r in caplog.records)
 
 
@@ -509,6 +510,102 @@ def test_all_leds_off_with_only_the_x_led_loaded_does_nothing() -> None:
     fake = FakeLedCore(labels=[DECOY_X])
     all_leds_off(fake)  # type: ignore[arg-type]
     assert fake.calls == []
+
+
+# ------------------------------------------- a failed close is a sticky notice
+
+
+@pytest.fixture
+def notices(monkeypatch: pytest.MonkeyPatch) -> list[tuple[BaseException, str]]:
+    """Capture what ``report_background_exception`` is asked to show."""
+    seen: list[tuple[BaseException, str]] = []
+    monkeypatch.setattr(
+        "pymmcore_gui._exceptions.report_background_exception",
+        lambda exc, context="", **_k: seen.append((exc, context)),
+    )
+    return seen
+
+
+def test_all_leds_off_reports_the_leds_it_could_not_close(
+    fake: FakeLedCore, notices: list[tuple[BaseException, str]]
+) -> None:
+    fake.fail_on.add("LED:L:37:2")
+    failed = all_leds_off(fake, report="leaving EPI mode")  # type: ignore[arg-type]
+    assert failed == ["LED:L:37:2"]
+    assert len(notices) == 1
+    exc, _context = notices[0]
+    assert getattr(exc, "persistent_notice", False) is True
+    assert "LED:L:37:2" in str(exc)
+    assert "leaving EPI mode" in str(exc)
+
+
+def test_all_leds_off_is_silent_when_every_led_closes(
+    fake: FakeLedCore, notices: list[tuple[BaseException, str]]
+) -> None:
+    assert all_leds_off(fake, report="leaving EPI mode") == []  # type: ignore[arg-type]
+    assert notices == []
+
+
+def test_all_leds_off_reports_when_the_leds_cannot_even_be_listed(
+    notices: list[tuple[BaseException, str]],
+) -> None:
+    broken = MagicMock()
+    broken.getLoadedDevicesOfType.side_effect = RuntimeError("core gone")
+    from pymmcore_gui.epi._led import ALL_LEDS
+
+    assert all_leds_off(broken, report="app shutdown") == [ALL_LEDS]
+    assert len(notices) == 1
+
+
+def test_a_close_that_works_on_the_second_try_gives_no_notice(
+    fake: FakeLedCore, notices: list[tuple[BaseException, str]]
+) -> None:
+    real = fake.setShutterOpen
+    tries: list[str] = []
+
+    def _flaky(label: str, state: bool) -> None:
+        tries.append(label)
+        if label == "LED:L:37:1" and tries.count(label) == 1:
+            raise RuntimeError("serial glitch")
+        real(label, state)
+
+    fake.setShutterOpen = _flaky  # type: ignore[method-assign]
+    assert all_leds_off(fake, report="x") == []  # type: ignore[arg-type]
+    assert tries.count("LED:L:37:1") == 2
+    assert fake.open["LED:L:37:1"] is False
+    assert notices == []
+
+
+def test_leaving_epi_reports_a_led_that_stays_lit(
+    notices: list[tuple[BaseException, str]],
+) -> None:
+    from pymmcore_gui.epi._tiger_guard import TigerSnapshot, exit_epi
+
+    fake = FakeLedCore()
+    fake.fail_on.add("LED:L:37:3")
+    mmc = MagicMock()
+    mmc.getLoadedDevicesOfType.side_effect = fake.getLoadedDevicesOfType
+    mmc.getDeviceLibrary.side_effect = fake.getDeviceLibrary
+    mmc.setShutterOpen.side_effect = fake.setShutterOpen
+    with patch("pymmcore_gui.asi_z_stack.asi_controller.close_all_lasers", MagicMock()):
+        exit_epi(mmc, TigerSnapshot(), restore_state=False)  # never raises
+    assert len(notices) == 1
+    assert "LED:L:37:3" in str(notices[0][0])
+
+
+def test_shutdown_reports_a_led_it_could_not_close(
+    fake: FakeLedCore, notices: list[tuple[BaseException, str]]
+) -> None:
+    fake.fail_on.add("LED:L:37:4")
+    mmc = _shutdown_core(fake)
+    with (
+        patch("pymmcore_gui.asi_z_stack.asi_controller.close_all_lasers", MagicMock()),
+        patch("pymmcore_gui._mmcore_shutdown._quiesce_background_reads", MagicMock()),
+    ):
+        shutdown_mmcore(mmc)
+    assert len(notices) == 1
+    assert "LED:L:37:4" in str(notices[0][0])
+    mmc.unloadAllDevices.assert_called_once_with()
 
 
 # ----------------------------------------------------------------- shutdown
