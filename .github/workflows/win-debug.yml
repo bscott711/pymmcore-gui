@@ -2,11 +2,15 @@ name: win-debug
 on:
   push:
     branches: [ci/windows-fixes]
-    paths: [".github/workflows/win-debug.yml", "tmp_probe/**"]
+    paths: [".github/workflows/win-debug.yml"]
 jobs:
   probe:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [nogpu, order, gpu_only]
     env:
       UV_FROZEN: 1
       UV_NO_SYNC: 1
@@ -47,18 +51,17 @@ jobs:
       - uses: pymmcore-plus/setup-mm-test-adapters@31681c9af4676362575c4e631f02474f37920e81
         with:
           version: ${{ steps.div.outputs.version }}
-      - name: Probe
-        working-directory: pymmcore-gui
-        continue-on-error: true
-        run: uv run python tmp_probe/probe.py
-      - name: Isolated failing files
+      - name: Run
         working-directory: pymmcore-gui
         continue-on-error: true
         shell: bash
         run: |
-          for f in test_spot_live_view test_notification_manager test_pixel_readout test_ndv_viewers test_run_errors_visible test_mda_dock_retention test_camera_worker_service; do
-            echo "=== $f"
-            timeout 600 uv run pytest -q -p no:cacheprovider --tb=line --durations=3 tests/$f.py 2>&1 | tail -25 || true
-          done
-          echo "=== spot_focus preview tests"
-          timeout 900 uv run pytest -q -p no:cacheprovider --tb=line tests/test_spot_focus_widget.py -k "preview_error_appears or polling_follows or apply_roi_and_full_frame" 2>&1 | tail -25 || true
+          case "${{ matrix.job }}" in
+          nogpu)
+            uv run pytest -v -p no:cacheprovider --tb=short -ra --durations=10 -m "not requires_gpu" --ignore=tests/test_main_window.py 2>&1 | tail -150 ;;
+          order)
+            uv run pytest -v -p no:cacheprovider --tb=line -ra tests/test_alignment_overlay_canvas.py tests/test_camera_alignment_widget.py tests/test_mda_dock_retention.py tests/test_spot_live_view.py tests/test_notification_manager.py tests/test_pixel_readout.py 2>&1 | tail -80 ;;
+          gpu_only)
+            echo "=== requires_gpu only"; uv run pytest -v -p no:cacheprovider --tb=short -m requires_gpu 2>&1 | tail -60
+            echo "=== main_window alone"; uv run pytest -v -p no:cacheprovider --tb=short tests/test_main_window.py 2>&1 | tail -60 ;;
+          esac
