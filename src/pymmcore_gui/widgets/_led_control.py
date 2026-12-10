@@ -18,11 +18,14 @@ MDA is running so it cannot interleave serial commands with the engine.
 from __future__ import annotations
 
 from contextlib import suppress
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from pymmcore_gui._qt.QtCore import Qt, QTimer
 from pymmcore_gui._qt.QtWidgets import (
+    QCheckBox,
+    QDoubleSpinBox,
     QGridLayout,
+    QGroupBox,
     QHBoxLayout,
     QLabel,
     QPushButton,
@@ -31,7 +34,7 @@ from pymmcore_gui._qt.QtWidgets import (
     QVBoxLayout,
     QWidget,
 )
-from pymmcore_gui._settings import SettingsV1
+from pymmcore_gui._settings import STROBE_TICK_MS, SettingsV1, _round_to_tick
 from pymmcore_gui.epi._led import (
     DEFAULT_CARD_ADDRESS,
     all_leds_off,
@@ -39,6 +42,16 @@ from pymmcore_gui.epi._led import (
     resolve_led_channels,
 )
 from pymmcore_gui.epi._mode import ScopeMode, active_controller, current_mode
+from pymmcore_gui.epi._strobe import (
+    StrobeUnavailable,
+    active_session,
+    centred_delay_ms,
+    read_orca_timing,
+    read_tgled_firmware,
+    ttl_plan,
+    window_ms,
+    window_warning,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -116,6 +129,7 @@ class LedControlWidget(QWidget):
         controls_layout.setContentsMargins(0, 0, 0, 0)
         controls_layout.addLayout(self._grid)
         controls_layout.addLayout(buttons)
+        controls_layout.addWidget(self._build_strobe_box())
 
         layout = QVBoxLayout(self)
         layout.addWidget(self._controls)
@@ -138,6 +152,138 @@ class LedControlWidget(QWidget):
         if (ctrl := active_controller()) is not None and hasattr(ctrl, "modeChanged"):
             ctrl.modeChanged.connect(self._on_mode_changed)
         self.rebuild()
+
+    # ----------------------------------------------------------------- strobe
+
+    def _build_strobe_box(self) -> QGroupBox:
+        """The stroboscopic-illumination controls (settings ``epi.strobe``)."""
+        strobe = SettingsV1.instance().epi.strobe
+        box = QGroupBox("Strobe (hardware-timed pulse in the exposure)")
+        self.strobe_enable = QCheckBox("Strobe")
+        self.strobe_enable.setToolTip(
+            "Snap, Live and MDA light the LED with a short pulse timed by the Orca "
+            "and the PLogic instead of keeping it on. Needs the strobe cabling."
+        )
+        self.strobe_width = QDoubleSpinBox()
+        self.strobe_width.setRange(STROBE_TICK_MS, 1000.0)
+        self.strobe_width.setDecimals(2)
+        self.strobe_width.setSingleStep(STROBE_TICK_MS)
+        self.strobe_width.setSuffix(" ms")
+        self.strobe_width.setKeyboardTracking(False)
+        self.strobe_auto = QCheckBox("Centre in the all-rows window")
+        self.strobe_delay = QDoubleSpinBox()
+        self.strobe_delay.setRange(0.0, 1000.0)
+        self.strobe_delay.setDecimals(2)
+        self.strobe_delay.setSingleStep(STROBE_TICK_MS)
+        self.strobe_delay.setSuffix(" ms")
+        self.strobe_delay.setKeyboardTracking(False)
+        self.strobe_info = QLabel()
+        self.strobe_info.setWordWrap(True)
+        self._strobe_readout: tuple[float, str] | None = None
+        self._hooked_service: object | None = None
+        self._service_links: list[tuple[Any, Any]] = []
+
+        grid = QGridLayout(box)
+        grid.addWidget(self.strobe_enable, 0, 0, 1, 2)
+        grid.addWidget(QLabel("Width"), 1, 0)
+        grid.addWidget(self.strobe_width, 1, 1)
+        grid.addWidget(self.strobe_auto, 2, 0, 1, 2)
+        grid.addWidget(QLabel("Delay"), 3, 0)
+        grid.addWidget(self.strobe_delay, 3, 1)
+        grid.addWidget(self.strobe_info, 4, 0, 1, 2)
+
+        self._syncing_strobe = True
+        self.strobe_enable.setChecked(strobe.enabled)
+        self.strobe_width.setValue(strobe.width_ms)
+        self.strobe_auto.setChecked(strobe.auto_delay)
+        self.strobe_delay.setValue(strobe.delay_ms)
+        self.strobe_delay.setEnabled(not strobe.auto_delay)
+        self._syncing_strobe = False
+        self.strobe_enable.toggled.connect(self._strobe_changed)
+        self.strobe_width.valueChanged.connect(self._strobe_changed)
+        self.strobe_auto.toggled.connect(self._strobe_changed)
+        self.strobe_delay.valueChanged.connect(self._strobe_changed)
+        self._update_strobe_info(read_camera=False)
+        return box
+
+    def _strobe_changed(self, *_: object) -> None:
+        """Save the strobe controls to settings and refresh the window readout."""
+        if self._syncing_strobe:
+            return
+        strobe = SettingsV1.instance().epi.strobe
+        strobe.enabled = self.strobe_enable.isChecked()
+        strobe.width_ms = _round_to_tick(self.strobe_width.value())
+        strobe.auto_delay = self.strobe_auto.isChecked()
+        strobe.delay_ms = _round_to_tick(self.strobe_delay.value())
+        self.strobe_delay.setEnabled(not strobe.auto_delay)
+        self._flush_timer.start()
+        self._update_strobe_info(read_camera=strobe.enabled)
+
+    def _update_strobe_info(self, *, read_camera: bool) -> None:
+        """Show the all-rows window and where the pulse falls in it, with warnings.
+
+        *read_camera* asks the Orca for its readout time (only possible while it is
+        idle); otherwise the last reading, or the row-timing estimate, is used.
+        """
+        from pymmcore_gui.epi._camera_service import get_epi_service
+
+        strobe = SettingsV1.instance().epi.strobe
+        epi = SettingsV1.instance().epi
+        if not strobe.enabled:
+            self.strobe_info.setText("Off: the LED stays on for the whole exposure.")
+            return
+        svc = get_epi_service()
+        self._hook_service(svc)
+        if read_camera or self._strobe_readout is None:
+            rows_of: Any = getattr(svc, "camera_rows", None)
+            n_rows = rows_of() if callable(rows_of) else None
+            rows = n_rows if isinstance(n_rows, int) else epi.camera.height
+            self._strobe_readout = read_orca_timing(svc, rows)
+        readout, source = self._strobe_readout
+        exposure = float(getattr(svc, "last_known_exposure_ms", 0.0) or 0.0) or 10.0
+        window = window_ms(exposure, readout)
+        width = strobe.width_ms
+        lines = []
+        try:
+            labels = list(resolve_led_channels(self._mmc, epi.card_address).values())
+            _mode, applied, note = ttl_plan(
+                read_tgled_firmware(self._mmc, labels), width
+            )
+        except StrobeUnavailable as exc:
+            applied, note = width, str(exc)
+        except Exception:
+            applied, note = width, ""
+        if note:
+            lines.append(note)
+        delay = strobe.delay_ms
+        if strobe.auto_delay and (c := centred_delay_ms(window, applied)) is not None:
+            delay = c
+        lines.append(
+            f"All-rows window {window:.2f} ms (exposure {exposure:g} ms - readout "
+            f"{readout:.2f} ms, {source}). Pulse {delay:g} to {delay + applied:g} ms."
+        )
+        if warn := window_warning(window, delay, applied):
+            lines.append(f"Warning: {warn}")
+        self.strobe_info.setText("\n".join(lines))
+
+    def _hook_service(self, svc: object | None) -> None:
+        """Follow the Orca's exposure and ROI so the window readout stays current."""
+        if svc is None or svc is self._hooked_service:
+            return
+        self._hooked_service = svc
+        with suppress(AttributeError, TypeError, RuntimeError):
+            for signal, slot in (
+                (svc.exposureChanged, self._on_exposure_changed),  # type: ignore[attr-defined]
+                (svc.roiChanged, self._on_roi_changed),  # type: ignore[attr-defined]
+            ):
+                signal.connect(slot)
+                self._service_links.append((signal, slot))
+
+    def _on_exposure_changed(self, *_: object) -> None:
+        self._update_strobe_info(read_camera=False)
+
+    def _on_roi_changed(self, *_: object) -> None:
+        self._update_strobe_info(read_camera=True)
 
     # ------------------------------------------------------------------ build
 
@@ -215,6 +361,7 @@ class LedControlWidget(QWidget):
         """Show the controller's current on/off state for every loaded LED."""
         if not self._epi_active_now():
             return
+        self._update_strobe_info(read_camera=self.strobe_enable.isChecked())
         self._syncing = True
         try:
             for row in self._rows.values():
@@ -238,6 +385,13 @@ class LedControlWidget(QWidget):
         row = self._rows[channel]
         row.power.setText("On" if on else "Off")
         if self._syncing or row.label is None:
+            return
+        if on and active_session() is not None:
+            self._status.setText(
+                "A strobe run is active: stop Live (or press All off) before "
+                "switching an LED on by hand."
+            )
+            self._resync(row)
             return
         try:
             if on:
@@ -303,7 +457,14 @@ class LedControlWidget(QWidget):
             self._status.clear()
 
     def turn_all_off(self) -> None:
-        """Close every TGLED channel (also allowed outside EPI)."""
+        """Close every TGLED channel (also allowed outside EPI).
+
+        Also undoes a strobe that is still programmed (TTL mode, PLogic, Orca output).
+        """
+        if active_session() is not None:
+            from pymmcore_gui.epi._camera_service import restore_strobe
+
+            restore_strobe("LED panel")
         failed = all_leds_off(
             self._mmc, SettingsV1.instance().epi.card_address, report="LED panel"
         )
@@ -329,6 +490,10 @@ class LedControlWidget(QWidget):
         self.refresh()  # no-op outside EPI
 
     def _disconnect(self) -> None:
+        for signal, slot in self._service_links:
+            with suppress(RuntimeError, TypeError):
+                signal.disconnect(slot)
+        self._service_links.clear()
         mmc = self._mmc
         with suppress(RuntimeError, TypeError):
             mmc.events.systemConfigurationLoaded.disconnect(self.rebuild)

@@ -28,6 +28,7 @@ from pydantic import (
     TypeAdapter,
     ValidationError,
     WrapSerializer,
+    field_validator,
     model_serializer,
     model_validator,
 )
@@ -923,6 +924,47 @@ class EpiCameraSettingsV1(BaseModel):
         )
 
 
+#: PLogic evaluation clock: 4 kHz, so every delay and width is a whole number of
+#: 0.25 ms ticks (``Z`` of a one-shot / delay cell counts clock pulses).
+STROBE_TICK_MS = 0.25
+
+
+def _round_to_tick(value: float) -> float:
+    """Round *value* (ms) to the nearest PLogic tick."""
+    return round(round(value / STROBE_TICK_MS) * STROBE_TICK_MS, 6)
+
+
+class EpiStrobeSettingsV1(BaseModel):
+    """Stroboscopic EPI illumination: a short LED pulse inside the Orca exposure.
+
+    Off by default; with ``enabled`` false EPI behaves exactly as without this
+    section. The pulse is timed by hardware: the Orca's programmable output starts
+    a PLogic delay and one-shot, which drive the TGLED's TTL IN (see
+    ``docs/epi_mode.md``). Times are in milliseconds and are rounded to the
+    PLogic's 0.25 ms ticks.
+    """
+
+    enabled: bool = False
+    """Whether Snap, Live and the EPI MDA light the LED with a hardware pulse."""
+    width_ms: float = Field(default=1.0, ge=STROBE_TICK_MS, le=1000.0)
+    """Pulse width. Whole milliseconds are used when the TGLED firmware is older
+    than 3.30 (``RT Y`` has 1 ms resolution there)."""
+    delay_ms: float = Field(default=0.0, ge=0.0, le=1000.0)
+    """Delay of the pulse after the start of the all-rows-exposing window (the
+    end of the Orca's readout). Ignored while ``auto_delay`` is on."""
+    auto_delay: bool = True
+    """Centre the pulse in the all-rows-exposing window (exposure minus readout);
+    ``delay_ms`` is used when the window is unknown or has no room."""
+    orca_output: int = Field(default=0, ge=0, le=2)
+    """Which Orca output connector (``OUTPUT TRIGGER ...[n]``) is cabled to the
+    PLogic."""
+
+    @field_validator("width_ms", "delay_ms", mode="after")
+    @classmethod
+    def _tick(cls, value: float) -> float:
+        return _round_to_tick(value)
+
+
 class EpiSettingsV1(BaseMMSettings):
     """Epifluorescence (EPI) mode settings: the TGLED card's LED channels."""
 
@@ -932,6 +974,8 @@ class EpiSettingsV1(BaseMMSettings):
     leds: list[EpiLedChannel] = Field(default_factory=_default_epi_leds)
     camera: EpiCameraSettingsV1 = Field(default_factory=EpiCameraSettingsV1)
     """The Orca camera identity (defaults to the rig's Orca Flash4.0 V2)."""
+    strobe: EpiStrobeSettingsV1 = Field(default_factory=EpiStrobeSettingsV1)
+    """Stroboscopic illumination (off by default)."""
 
 
 class SettingsV1(BaseMMSettings):

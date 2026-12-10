@@ -39,8 +39,10 @@ from .worker_messages import (
     ArmLiveCmd,
     ErrorMsg,
     FrameMsg,
+    GetPropertiesCmd,
     GetROICmd,
     PropertiesSetMsg,
+    PropertyValuesMsg,
     ReadyMsg,
     RoiMsg,
     SetPropertiesCmd,
@@ -439,6 +441,30 @@ class CameraWorkerHandle:
         if msg.error is not None:
             raise RuntimeError(f"{self.camera_label}: {msg.error}")
 
+    def get_properties(
+        self, names: tuple[str, ...], timeout: float = 5.0
+    ) -> dict[str, tuple[str, tuple[str, ...]]]:
+        """Read camera properties: ``{name: (value, allowed values)}``.
+
+        Names the camera does not have are left out. Only valid while idle, with
+        the same request/response contract as :meth:`set_properties`.
+        """
+        assert self.conn is not None
+        self.conn.send(GetPropertiesCmd(self.camera_label, names))
+        if not self._poll(timeout):
+            raise TimeoutError(
+                f"{self.camera_label} did not respond to a property read "
+                f"within {timeout:.1f}s"
+            )
+        msg = self.recv()
+        if not isinstance(msg, PropertyValuesMsg):
+            raise RuntimeError(
+                f"{self.camera_label}: unexpected reply to property read: {msg!r}"
+            )
+        if msg.error is not None:
+            raise RuntimeError(f"{self.camera_label}: {msg.error}")
+        return msg.values
+
     def _recv_roi(self, timeout: float) -> tuple[int, int, int, int]:
         if not self._poll(timeout):
             raise TimeoutError(
@@ -586,6 +612,15 @@ class CameraWorkerPool:
     ) -> None:
         """Set *camera_label*'s properties via its worker. Only valid while idle."""
         self._worker_for(camera_label).set_properties(values, timeout)
+
+    def get_properties(
+        self,
+        camera_label: str,
+        names: tuple[str, ...],
+        timeout: float = 5.0,
+    ) -> dict[str, tuple[str, tuple[str, ...]]]:
+        """Read *camera_label*'s properties via its worker. Only valid while idle."""
+        return self._worker_for(camera_label).get_properties(names, timeout)
 
     def iter_frames(
         self, stall_timeout_s: float = DEFAULT_STALL_TIMEOUT_S
