@@ -23,6 +23,9 @@ SELECTOR_PROP = "Physical Shutter 1"
 # Marker the added comment block carries on every line.
 _ADDED_COMMENT = "# EPI "
 
+# Comment block above the System/Startup defaults added on the rig (2026-12-10).
+_STARTUP_COMMENT = "# Startup defaults"
+
 
 def _lines(path: Path) -> list[str]:
     return path.read_text(encoding="ascii").splitlines()
@@ -35,13 +38,56 @@ def _is_added_led_line(line: str) -> bool:
     return tokens[0] == "ConfigGroup" and tokens[1] == "EPI LEDs"
 
 
+def _preset_rows(epi: list[str]) -> set[tuple[str, ...]]:
+    """(device, property, value) of every preset row outside the System group."""
+    rows = set()
+    for line in epi:
+        tokens = line.split(",")
+        if tokens[0] == "ConfigGroup" and len(tokens) == 6 and tokens[1] != "System":
+            rows.add(tuple(tokens[3:]))
+    return rows
+
+
+def _is_startup_mirror(line: str, epi: list[str]) -> bool:
+    """A System/Startup line that repeats one row of an existing preset exactly.
+
+    Those make the selection groups (Joystick Wheels, EPI LEDs, Lasers) start
+    matched instead of pink; they set nothing a preset click would not.
+    """
+    tokens = line.split(",")
+    return (
+        tokens[:3] == ["ConfigGroup", "System", "Startup"]
+        and len(tokens) == 6
+        and tuple(tokens[3:]) in _preset_rows(epi)
+    )
+
+
+def _startup_comment_block(epi: list[str]) -> list[str]:
+    """The comment lines from the _STARTUP_COMMENT marker to the next non-comment."""
+    if not any(line.startswith(_STARTUP_COMMENT) for line in epi):
+        return []
+    start = next(i for i, ln in enumerate(epi) if ln.startswith(_STARTUP_COMMENT))
+    block = []
+    for line in epi[start:]:
+        if not line.startswith("#"):
+            break
+        block.append(line)
+    return block
+
+
 def _added(epi: list[str], opm: list[str]) -> list[str]:
     """Lines of the EPI cfg that are not part of the OPM cfg (in order)."""
+    startup_comments = set(_startup_comment_block(epi))
     return [
         line
         for line in epi
         if line.startswith(_ADDED_COMMENT)
-        or (line and not line.startswith("#") and _is_added_led_line(line))
+        or line in startup_comments
+        or (
+            line
+            and not line.startswith("#")
+            and (_is_added_led_line(line) or _is_startup_mirror(line, epi))
+        )
     ]
 
 
@@ -90,7 +136,7 @@ def test_added_lines_name_only_address_37() -> None:
     assert not any("LED:X:31" in line for line in epi)
 
 
-def test_added_lines_do_not_touch_core_system_or_startup() -> None:
+def test_added_lines_do_not_touch_core_and_startup_only_mirrors_presets() -> None:
     epi = _lines(EPI_CFG)
     opm = set(_lines(OPM_CFG))
     for line in epi:
@@ -98,9 +144,43 @@ def test_added_lines_do_not_touch_core_system_or_startup() -> None:
             continue
         tokens = line.split(",")
         assert "Core" not in tokens, line
-        assert "System" not in tokens, line
-        assert "Startup" not in tokens, line
         assert tokens[0] != "Property", line  # no property writes at all
+        if "System" in tokens or "Startup" in tokens:
+            assert _is_startup_mirror(line, epi), line
+
+
+def test_startup_defaults_select_z_p_led488_and_405() -> None:
+    epi = _lines(EPI_CFG)
+    opm = set(_lines(OPM_CFG))
+    added = {
+        tuple(line.split(",")[3:])
+        for line in epi
+        if line not in opm and line.startswith("ConfigGroup,System,Startup,")
+    }
+
+    def preset(group: str, name: str) -> set[tuple[str, ...]]:
+        prefix = f"ConfigGroup,{group},{name},"
+        return {tuple(ln.split(",")[3:]) for ln in epi if ln.startswith(prefix)}
+
+    expected = (
+        preset("Joystick Wheels", "Z_P")
+        | preset("EPI LEDs", "LED488")
+        | preset("Lasers", "405nm")
+    )
+    assert len(expected) == 6
+    assert added == expected
+
+
+def test_startup_mirror_check_rejects_a_value_no_preset_uses() -> None:
+    epi = _lines(EPI_CFG)
+    bogus = "ConfigGroup,System,Startup,PLogic:E:36,OutputChannel,output 99 only"
+    assert not any(
+        ln.endswith(",PLogic:E:36,OutputChannel,output 99 only") for ln in epi
+    )
+    assert not _is_startup_mirror(bogus, epi)
+    assert _is_startup_mirror(
+        "ConfigGroup,System,Startup,EPI LED Selector,Physical Shutter 1,LED:L:37:1", epi
+    )
 
 
 def _epi_rows() -> list[list[str]]:
