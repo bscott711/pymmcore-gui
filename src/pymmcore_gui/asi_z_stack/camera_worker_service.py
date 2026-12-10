@@ -444,7 +444,11 @@ class CameraWorkerService(QObject):
                 self._build_worker_handle(label) for label in snapshot.camera_labels
             ]
             pool = CameraWorkerPool(workers)
-            pool.spawn_all(ready_timeout=hw.worker_ready_timeout_s)
+            try:
+                pool.spawn_all(ready_timeout=hw.worker_ready_timeout_s)
+            except BaseException:
+                self._abandon_spawned_pool(pool)
+                raise
             return pool
 
         def _on_finished(pool: object) -> None:
@@ -465,6 +469,10 @@ class CameraWorkerService(QObject):
             with self._lock:
                 self._state = CameraWorkerServiceState.INACTIVE
             self._snapshot = None
+            try:
+                self._on_spawn_failed(exc)
+            except Exception:
+                logger.exception("Spawn-failure hook failed.")
             if self._mmc is not None:
                 try:
                     reload_cameras_after_handoff(self._mmc, hw, snapshot)
@@ -478,6 +486,24 @@ class CameraWorkerService(QObject):
         worker = create_worker(_spawn, _start_thread=True)
         worker.returned.connect(_on_finished)
         worker.errored.connect(_on_errored)
+
+    def _abandon_spawned_pool(self, pool: CameraWorkerPool) -> None:
+        """Handle a ``spawn_all`` that raised (spawn thread).
+
+        The OPM service does nothing (as before); a subclass may stop the
+        half-started workers.
+        """
+
+    def _on_spawn_failed(self, exc: BaseException) -> None:
+        """Handle a failed spawn (GUI thread; the state is already ``INACTIVE``).
+
+        The OPM service does nothing here (the failure is only logged); a
+        subclass may tell the user.
+        """
+
+    def _live_stall_timeout_s(self) -> float:
+        """Seconds without a frame before the Live drain gives up."""
+        return 5.0
 
     def _build_worker_handle(self, label: str) -> CameraWorkerHandle:
         snapshot = self._snapshot
@@ -764,7 +790,7 @@ class CameraWorkerService(QObject):
                 img,
                 camera_metadata,
                 images_remaining,
-            ) in pool.iter_frames(stall_timeout_s=5.0):
+            ) in pool.iter_frames(stall_timeout_s=self._live_stall_timeout_s()):
                 with self._lock:
                     already_pending = camera_label in self._latest_live
                     self._latest_live[camera_label] = (

@@ -284,6 +284,17 @@ note the BNC1 trigger count, frame counts and zarr shape each time.
      right frame count, `frame_meta` shows the right `extra.epi.led_pct` per
      channel and the CRISP Z state, and the engine sent no piezo or stage Z
      command.
+   Failure paths (added with the LED and mode safety fixes, which are tested
+   on fakes only; they act only after something went wrong):
+   - click Snap or Live in the first second after Run on an EPI run: it is
+     refused with a message that an MDA is running, and no LED lights;
+   - load a config (File > Load) while EPI Live runs: Live stops, the Orca
+     stops streaming and the LED goes dark;
+   - start the app with the Orca unplugged or its driver missing, enter EPI:
+     a notice that stays says the Orca worker failed to start; Snap, Live and
+     Run say to leave and re-enter EPI; re-entering after fixing it works;
+   - if an LED close ever fails (serial error), a notice that stays names the
+     LED: close it from the LED panel, or check the TGLED card.
 6. Back to OPM: repeat step 2. CRISP states are as you left them and both
    joystick wheels work.
 7. Restart the app: it starts in OPM, percentages are remembered, every LED is

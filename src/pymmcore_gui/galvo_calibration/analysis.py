@@ -41,6 +41,11 @@ opposite sign and flags a result that depends on it. With the 2 x 2 matrix
 and the same step with the camera pixel as ruler is ``step * p / p_meas``: the
 stage scale cancels there. The slice slope is ``step / deg_per_plane``.
 
+The single-move fallback, :func:`fit_single_move`, uses one stage move of known
+length along the scan axis and the camera pixel (as
+:func:`estimate_step_single_axis` does); it is labelled as such and measures
+none of the cross-checks.
+
 Volumes are reduced per plane to two max projections (``kv``: planes x columns,
 ``ku``: planes x rows) on which beads are found and matched; see
 :class:`ProjectionAccumulator`.
@@ -66,7 +71,12 @@ if TYPE_CHECKING:
     from numpy.typing import NDArray
 
 __all__ = [
+    "CALIBRATION_MODES",
     "DESCENDING_SWEEP_NOTE",
+    "FULL_MODE",
+    "SINGLE_MOVE_MIN_PLANES",
+    "SINGLE_MOVE_MODE",
+    "SINGLE_MOVE_NOTE",
     "TILT_NOTE_REL",
     "BeadList",
     "CalibrationError",
@@ -80,6 +90,7 @@ __all__ = [
     "estimate_step_single_axis",
     "find_beads",
     "fit_calibration",
+    "fit_single_move",
     "from_json_dict",
     "geometry_for_sweep",
     "reduce_volume",
@@ -801,21 +812,63 @@ def estimate_step_single_axis(
     bias does not arise, but it carries none of the cross-checks of
     :func:`fit_calibration`. ``nominal_step_um`` only fixes the sign of ``Dy``.
     """
-    p = geometry.pixel_um
-    dx = p * shift.dv
-    dz = p * geometry.sin_theta * shift.du
-    dy_mag = math.sqrt(max(distance_um**2 - dx**2 - dz**2, 0.0))
-    shear = geometry.row_sign * p * geometry.cos_theta * shift.du
-    sign = 1.0 if shift.dk * nominal_step_um + shear >= 0 else -1.0
-    if shift.dk == 0:
-        raise CalibrationError("zero plane shift: the move was not along the scan")
-    step = abs((sign * dy_mag - shear) / shift.dk)
+    step = _single_axis_step(
+        distance_um,
+        shift.dk,
+        shift.du,
+        shift.dv,
+        nominal_step_um=nominal_step_um,
+        geometry=geometry,
+    )
     return SingleAxisEstimate(step_um=step, ratio_to_nominal=step / nominal_step_um)
+
+
+def _single_axis_step(
+    distance_um: float,
+    dk: float,
+    du: float,
+    dv: float,
+    *,
+    nominal_step_um: float,
+    geometry: Geometry,
+    tilt_fix: bool = True,
+) -> float:
+    """Step per plane from one move of length ``distance_um`` (shared helper).
+
+    ``tilt_fix`` False leaves the tilt shear ``row_sign p cos(theta) du`` out of
+    ``dk``.
+    """
+    p = geometry.pixel_um
+    dx = p * dv
+    dz = p * geometry.sin_theta * du
+    dy_mag = math.sqrt(max(distance_um**2 - dx**2 - dz**2, 0.0))
+    shear = geometry.row_sign * p * geometry.cos_theta * du if tilt_fix else 0.0
+    sign = 1.0 if dk * nominal_step_um + shear >= 0 else -1.0
+    if dk == 0:
+        raise CalibrationError("zero plane shift: the move was not along the scan")
+    return abs((sign * dy_mag - shear) / dk)
 
 
 # --------------------------------------------------------------------------- #
 # The calibration fit
 # --------------------------------------------------------------------------- #
+
+
+#: Calibration modes: the full fit (moves along stage X and Y) and the fallback from
+#: one stage move (:func:`fit_single_move`).
+FULL_MODE = "full"
+SINGLE_MOVE_MODE = "single_move"
+CALIBRATION_MODES = (FULL_MODE, SINGLE_MOVE_MODE)
+#: A single move that shifts the beads by fewer planes than this is flagged (bead
+#: localisation, about 0.1 plane, then costs a percent or more).
+SINGLE_MOVE_MIN_PLANES = 10.0
+#: Said (first of the fit's warnings) by every single-move result.
+SINGLE_MOVE_NOTE = (
+    "This is the single-move fallback: one stage move of known length and the "
+    "camera pixel size give the step. It does not check the angle of the scan axis, "
+    "the orthogonality of the stage axes or the stage scale; the full mode, with "
+    "moves along stage X and Y, does."
+)
 
 
 @dataclass(frozen=True)
@@ -846,6 +899,13 @@ class CalibrationFit:
     volume (reference first) in (planes, rows, columns). ``nominal_consistent`` is
     ``|step - nominal| <= max(k * se, floor * nominal)`` with ``k`` and ``floor`` the
     arguments of :func:`fit_calibration`.
+
+    ``mode`` is :data:`FULL_MODE` for :func:`fit_calibration` and
+    :data:`SINGLE_MOVE_MODE` for :func:`fit_single_move`, the fallback from one
+    stage move: it measures none of the cross-check fields (they are NaN, the
+    matrix is NaN, ``stage_handedness`` is 0) and its first warning is
+    :data:`SINGLE_MOVE_NOTE`. A result written before the field existed has the
+    full mode.
     """
 
     step_um: float
@@ -885,6 +945,7 @@ class CalibrationFit:
     step_um_opposite_row_sign: float = math.nan
     tilt_sign_effect_rel: float = math.nan
     tilt_sign_matters: bool = False
+    mode: str = FULL_MODE
 
 
 class _Derived(NamedTuple):
@@ -1250,6 +1311,280 @@ def fit_calibration(
         step_um_opposite_row_sign=step_opp,
         tilt_sign_effect_rel=sign_effect,
         tilt_sign_matters=sign_matters,
+    )
+
+
+def fit_single_move(
+    stage_xy_um: NDArray[Any] | Sequence[Sequence[float]],
+    shifts: Sequence[ShiftEstimate],
+    *,
+    deg_per_plane: float,
+    nominal_step_um: float,
+    geometry: Geometry = Geometry(),  # noqa: B008
+    shift_floor_px: float = 0.005,
+    repeat_tol_um: float = 0.5,
+    consistency_sigma: float = 3.0,
+    consistency_floor_rel: float = 0.005,
+    min_planes: float = SINGLE_MOVE_MIN_PLANES,
+    min_scan_fraction: float = 0.5,
+    min_beads_warn: int = 10,
+    residual_warn_px: float = 0.3,
+    se_warn_rel: float = 0.01,
+) -> CalibrationFit:
+    """Fit the slice step and slope from ONE stage move (the labelled fallback).
+
+    The volumes are the reference (row 0), one volume after a stage move of known
+    length along the scan axis and, optionally, volumes back at the start. The step
+    is that of :func:`estimate_step_single_axis` (``D**2 = Dx**2 + Dy**2 + Dz**2``
+    gives ``|Dy|``, then ``step = (Dy - s p cos(theta) du) / dk``) with ``D`` the
+    distance *read back* of the moved volume. It needs the camera pixel and does
+    not check the scan-axis angle, the orthogonality of the stage axes or the stage
+    scale, which the full mode (:func:`fit_calibration`) does: the result says so
+    (:data:`SINGLE_MOVE_NOTE`, ``mode``) and the fields only the full mode
+    measures are NaN.
+
+    **The uncertainty is statistical only**: the shift errors of the moved volume
+    (each widened by ``shift_floor_px``) propagated through the step by central
+    differences. It excludes the stage scale, which moves the step one for one.
+
+    Parameters
+    ----------
+    stage_xy_um : array_like
+        ``(n, 2)`` stage positions *read back* in um, the reference first, ``n >= 2``.
+    shifts : sequence of ShiftEstimate
+        ``n - 1`` entries, the shift of volume ``i + 1`` against the reference.
+    deg_per_plane : float
+        Galvo angle per plane (deg); the slope is ``step / deg_per_plane``.
+    nominal_step_um : float
+        Nominal step (um per plane): fixes the sign of ``Dy`` and the ratio.
+    geometry : Geometry, optional
+        Camera pixel, sheet angle and row sign.
+    shift_floor_px : float, optional
+        Error added in quadrature to every shift error (planes or pixels).
+    repeat_tol_um : float, optional
+        A volume within this distance of the reference counts as a return to it.
+    consistency_sigma, consistency_floor_rel : float, optional
+        ``nominal_consistent`` is ``|step - nominal| <= max(k se, f nominal)``.
+    min_planes : float, optional
+        Warn when the move shifts the beads by fewer planes than this.
+    min_scan_fraction : float, optional
+        Warn when less of the move than this was along the scan axis.
+    min_beads_warn : int, optional
+        Warn when the moved volume matched fewer beads than this.
+    residual_warn_px : float, optional
+        Warn when a return volume differs from the reference by more than this.
+    se_warn_rel : float, optional
+        Warn when the relative statistical error of the step exceeds this.
+
+    Returns
+    -------
+    CalibrationFit
+        With ``mode == SINGLE_MOVE_MODE``.
+
+    Raises
+    ------
+    CalibrationError
+        Fewer than two volumes, no move, more than one moved volume, or a move that
+        did not shift the beads by at least one plane (it was not along the scan
+        axis).
+    """
+    pos = np.asarray(stage_xy_um, dtype=np.float64)
+    if pos.ndim != 2 or pos.shape[1] != 2:
+        raise CalibrationError("stage_xy_um must have shape (n, 2)")
+    n = pos.shape[0]
+    if len(shifts) != n - 1:
+        raise CalibrationError(
+            f"{n} stage positions need {n - 1} shifts, got {len(shifts)}"
+        )
+    if n < 2:
+        raise CalibrationError("need at least 2 volumes (reference and the move)")
+    dist = np.linalg.norm(pos - pos[0], axis=1)
+    j = int(np.argmax(dist))
+    d_um = float(dist[j])
+    if d_um <= repeat_tol_um:
+        raise CalibrationError(
+            f"the stage did not move (the farthest volume is {d_um:.2f} um from the "
+            f"reference, at most {repeat_tol_um:g} um counts as no move)"
+        )
+    for i in range(1, n):
+        if i != j and dist[i] > repeat_tol_um:
+            raise CalibrationError(
+                "a single-move run has one moved volume and the others back at the "
+                f"start, but volume {i} is {float(dist[i]):.2f} um from the "
+                f"reference (more than {repeat_tol_um:g} um) as well as volume {j}"
+            )
+
+    s = shifts[j - 1]
+    dk, du, dv = float(s.dk), float(s.du), float(s.dv)
+    if abs(dk) < 1.0:
+        raise CalibrationError(
+            f"the move of {d_um:.1f} um shifted the beads by only {abs(dk):.2f} "
+            "planes: it did not run through the light sheet, so the move axis is "
+            "not the scan axis"
+        )
+
+    def step_of(
+        a: float, b: float, c: float, geom: Geometry = geometry, fix: bool = True
+    ) -> float:
+        return _single_axis_step(
+            d_um, a, b, c, nominal_step_um=nominal_step_um, geometry=geom, tilt_fix=fix
+        )
+
+    step = step_of(dk, du, dv)
+    step_raw = step_of(dk, du, dv, fix=False)
+    opposite = dataclasses.replace(geometry, row_sign=-geometry.row_sign)
+    step_opp = step_of(dk, du, dv, geom=opposite)
+    sign_effect = abs(step_opp - step) / step
+
+    errs = np.sqrt(
+        np.nan_to_num(np.array([s.se_dk, s.se_du, s.se_dv], dtype=np.float64), nan=1.0)
+        ** 2
+        + shift_floor_px**2
+    )
+    var = 0.0
+    x0 = (dk, du, dv)
+    h = 1e-3
+    for c in range(3):
+        up = [x0[0], x0[1], x0[2]]
+        dn = [x0[0], x0[1], x0[2]]
+        up[c] += h
+        dn[c] -= h
+        grad = (step_of(up[0], up[1], up[2]) - step_of(dn[0], dn[1], dn[2])) / (2.0 * h)
+        var += (grad * float(errs[c])) ** 2
+    se_step = math.sqrt(var)
+
+    sign_matters = bool(
+        not geometry.row_sign_confirmed
+        and sign_effect > max(3.0 * se_step / step, 0.005)
+    )
+    tol = max(consistency_sigma * se_step, consistency_floor_rel * nominal_step_um)
+    consistent = abs(step - nominal_step_um) <= tol
+
+    # tilt of the stage plane: row shift per um of stage move
+    drift = abs(du) / d_um
+    tilt_deg = math.degrees(math.atan(drift * geometry.pixel_um * geometry.sin_theta))
+    # the part of the move along the scan axis (the rest went along the columns, the
+    # rows or the light sheet's depth)
+    dy_fraction = (
+        math.sqrt(
+            max(
+                d_um**2
+                - (geometry.pixel_um * dv) ** 2
+                - (geometry.pixel_um * geometry.sin_theta * du) ** 2,
+                0.0,
+            )
+        )
+        / d_um
+    )
+
+    # drift check from volumes at the start position (the reference counts)
+    y = np.zeros((n, 3))
+    for i, sh in enumerate(shifts, start=1):
+        y[i] = (sh.dk, sh.du, sh.dv)
+    disagree = float("nan")
+    for a in range(n):
+        for b in range(a + 1, n):
+            if np.linalg.norm(pos[a] - pos[b]) <= repeat_tol_um:
+                dd = float(np.max(np.abs(y[a] - y[b])))
+                disagree = dd if math.isnan(disagree) else max(disagree, dd)
+
+    warns: list[str] = [SINGLE_MOVE_NOTE]
+    if abs(dk) < min_planes:
+        warns.append(
+            f"The move shifted the beads by only {abs(dk):.1f} planes; bead "
+            f"localisation then costs about {100 * 0.1 / abs(dk):.0f} % of the "
+            "step. Use a larger move."
+        )
+    if dy_fraction < min_scan_fraction:
+        warns.append(
+            f"Only {100 * dy_fraction:.0f} % of the move was along the scan axis "
+            "(the rest shifted the beads along the columns or the rows)."
+        )
+    if s.n_beads < min_beads_warn:
+        warns.append(
+            f"Few matched beads (under {min_beads_warn}) in volume {j}; its shift "
+            "is poorly determined."
+        )
+    if abs(s.dk_disagreement) > max(0.3, 4.0 * s.se_dk):
+        warns.append(
+            f"The plane shift from the kv and ku projections disagrees in volume {j}."
+        )
+    if s.vote_ratio > 0.6:
+        warns.append(
+            "The coarse bead match was ambiguous (runner-up vote above 60 % of the "
+            f"winner) in volume {j}."
+        )
+    if disagree != disagree:
+        warns.append(
+            "There is no volume back at the start position: drift between volumes "
+            "was not checked."
+        )
+    elif disagree > residual_warn_px:
+        warns.append(
+            f"A return to the same stage position shifts the pattern by "
+            f"{disagree:.2f} (planes or px): drift or backlash between volumes."
+        )
+    if tilt_deg > 2.0:
+        warns.append(
+            f"The stage plane is tilted by about {tilt_deg:.1f} deg against the "
+            "image plane; the tilt correction was applied (yes)."
+        )
+    if sign_matters:
+        warns.append(
+            "The stage plane is tilted along the scan axis and the result depends "
+            "on a sign that has not been confirmed on this microscope (whether the "
+            "camera rows run the same way as the galvo sweep). The two candidates "
+            f"are {step / float(deg_per_plane):.2f} and "
+            f"{step_opp / float(deg_per_plane):.2f} um/deg. Reduce the tilt (level "
+            "the sample) or confirm the sign."
+        )
+    if se_step > se_warn_rel * step:
+        warns.append(
+            f"The statistical uncertainty of the step is {100 * se_step / step:.1f}"
+            f" % (above {100 * se_warn_rel:.0f} %): use a larger move or more beads."
+        )
+
+    deg = float(deg_per_plane)
+    nan = math.nan
+    return CalibrationFit(
+        step_um=step,
+        step_se_um=se_step,
+        slope_um_per_deg=step / deg,
+        slope_se_um_per_deg=se_step / deg,
+        pixel_um_measured=nan,
+        pixel_um_measured_se=nan,
+        step_um_pixel_ref=nan,
+        step_se_um_pixel_ref=nan,
+        slope_um_per_deg_pixel_ref=nan,
+        slope_se_um_per_deg_pixel_ref=nan,
+        scan_axis_to_stage_x_deg=nan,
+        stage_rotation_deg=nan,
+        axes_orthogonality_deg=nan,
+        stage_handedness=0,
+        row_drift_per_um=drift,
+        stage_tilt_deg=tilt_deg,
+        residual_rms_planes=nan,
+        residual_rms_px=nan,
+        residuals=tuple((nan, nan, nan) for _ in range(n)),
+        reduced_chi2=(nan, nan, nan),
+        repeat_position_disagreement=disagree,
+        n_moves=n - 1,
+        n_volumes=n,
+        ratio_to_nominal=step / nominal_step_um,
+        ratio_se=se_step / nominal_step_um,
+        nominal_step_um=float(nominal_step_um),
+        deg_per_plane=deg,
+        nominal_consistent=bool(consistent),
+        tilt_correction_applied=True,
+        matrix=((nan, nan), (nan, nan), (nan, nan)),
+        stage_xy_um=tuple((float(a), float(b)) for a, b in pos),
+        geometry=geometry,
+        warnings=tuple(warns),
+        step_um_no_tilt_correction=step_raw,
+        step_um_opposite_row_sign=step_opp,
+        tilt_sign_effect_rel=sign_effect,
+        tilt_sign_matters=sign_matters,
+        mode=SINGLE_MOVE_MODE,
     )
 
 

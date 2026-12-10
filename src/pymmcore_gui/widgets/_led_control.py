@@ -304,7 +304,12 @@ class LedControlWidget(QWidget):
 
     def turn_all_off(self) -> None:
         """Close every TGLED channel (also allowed outside EPI)."""
-        all_leds_off(self._mmc, SettingsV1.instance().epi.card_address)
+        failed = all_leds_off(
+            self._mmc, SettingsV1.instance().epi.card_address, report="LED panel"
+        )
+        if failed:
+            self.refresh()  # show what the card reports, not what we asked for
+            return
         self._syncing = True
         try:
             for row in self._rows.values():

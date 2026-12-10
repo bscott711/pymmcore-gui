@@ -16,6 +16,7 @@ import sys
 from typing import TYPE_CHECKING, Any
 
 from pymmcore_gui.galvo_calibration.analysis import (
+    SINGLE_MOVE_MODE,
     CalibrationFit,
     strict_json,
     to_json_dict,
@@ -49,6 +50,8 @@ def format_text(res: RunAnalysis) -> str:
         lines.append(f"No calibration: {res.error}")
     else:
         p = fit.geometry.pixel_um
+        if fit.mode == SINGLE_MOVE_MODE:
+            lines.append("Mode: single move (fallback; see the warnings)")
         lines += [
             f"Camera used: {res.camera}",
             f"Step: {fit.step_um:.5f} +/- {fit.step_se_um:.5f} um per plane "
@@ -61,9 +64,10 @@ def format_text(res: RunAnalysis) -> str:
             f"against {p:g} um; step with the camera pixel as ruler "
             f"{_num(fit.step_um_pixel_ref, '.5f')} um, slope "
             f"{_num(fit.slope_um_per_deg_pixel_ref, '.3f')} um/deg",
-            f"Angles: scan axis to stage X {fit.scan_axis_to_stage_x_deg:.2f} deg, "
-            f"stage rotation {fit.stage_rotation_deg:+.2f} deg, axes "
-            f"{fit.axes_orthogonality_deg:.2f} deg apart, stage tilt "
+            f"Angles: scan axis to stage X "
+            f"{_num(fit.scan_axis_to_stage_x_deg, '.2f')} deg, stage rotation "
+            f"{_num(fit.stage_rotation_deg, '+.2f')} deg, axes "
+            f"{_num(fit.axes_orthogonality_deg, '.2f')} deg apart, stage tilt "
             f"{fit.stage_tilt_deg:.2f} deg",
             f"Residuals: rms {_num(fit.residual_rms_planes, '.3f')} planes, "
             f"{_num(fit.residual_rms_px, '.3f')} px; return-to-start drift "

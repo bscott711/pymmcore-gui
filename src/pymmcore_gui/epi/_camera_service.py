@@ -27,6 +27,7 @@ from typing import TYPE_CHECKING, ClassVar
 
 import numpy as np
 
+from pymmcore_gui import _exceptions
 from pymmcore_gui._settings import SettingsV1
 from pymmcore_gui.asi_z_stack.camera_handoff import (
     CameraHandoffSnapshot,
@@ -37,13 +38,23 @@ from pymmcore_gui.asi_z_stack.camera_worker_service import (
     CameraWorkerService,
     CameraWorkerServiceState,
 )
-from pymmcore_gui.asi_z_stack.worker_pool import CameraWorkerHandle
-from pymmcore_gui.epi._led import apply_led, channel_for_preset, resolve_led_channels
+from pymmcore_gui.asi_z_stack.worker_pool import (
+    DEFAULT_STALL_TIMEOUT_S,
+    CameraWorkerHandle,
+)
+from pymmcore_gui.epi._led import (
+    apply_led,
+    channel_for_preset,
+    close_led,
+    report_led_not_closed,
+    resolve_led_channels,
+)
 from pymmcore_gui.epi._mode import (
     EpiModeRefusal,
     ScopeMode,
     _is_deleted,
     current_mode,
+    mda_in_progress,
 )
 from pymmcore_gui.epi._tiger_guard import EPI_CHANNEL_GROUP
 
@@ -60,6 +71,29 @@ logger = logging.getLogger("pymmcore_gui")
 
 #: Shown when EPI entry is refused because the Orca settings are empty.
 NOT_CONFIGURED = "Set the Orca camera in settings (epi.camera) first"
+
+
+class EpiCameraStartError(RuntimeError):
+    """The Orca camera worker could not be started (or has died)."""
+
+    #: Keep the notification on screen: nothing in EPI mode works until it is fixed.
+    persistent_notice = True
+
+
+def not_ready_message(state: CameraWorkerServiceState) -> str:
+    """Why the Orca cannot take Snap, Live or a run in *state* (user text)."""
+    if state is CameraWorkerServiceState.INACTIVE:
+        return (
+            "The Orca camera is not running: its worker failed to start (see the "
+            "error notice and the log). Leave EPI mode and enter it again to try "
+            "again."
+        )
+    return f"The Orca camera is not ready (state={state.name}); try again shortly."
+
+
+def stall_timeout_s(exposure_ms: float) -> float:
+    """Seconds to wait for an Orca frame: the stall guard plus one exposure."""
+    return DEFAULT_STALL_TIMEOUT_S + max(0.0, exposure_ms) / 1000.0
 
 
 class EpiCameraWorkerService(CameraWorkerService):
@@ -148,6 +182,38 @@ class EpiCameraWorkerService(CameraWorkerService):
             ),
             n_slots=self.hw.frame_ring_slots_per_camera,
         )
+
+    # ------------------------------------------------- spawn failure, timeouts
+
+    def _abandon_spawned_pool(self, pool: CameraWorkerPool) -> None:
+        """A failed or timed-out spawn: stop the half-started Orca worker.
+
+        Otherwise a worker that missed the ready timeout but is still alive keeps
+        the Orca open (the retry on re-entry cannot open it) and, being non-daemon,
+        blocks the interpreter at exit. Runs on the spawn thread; never raises.
+        """
+        try:
+            pool.shutdown_all(timeout=self.hw.worker_shutdown_timeout_s)
+        except Exception:
+            logger.exception("Could not stop the Orca worker after a failed start")
+
+    def _on_spawn_failed(self, exc: BaseException) -> None:
+        """Tell the user, in a notice that stays, why EPI has no camera."""
+        err = EpiCameraStartError(
+            f"The Orca camera worker failed to start: {exc}. Leave EPI mode and "
+            "enter it again to try again."
+        )
+        err.__cause__ = exc
+        _exceptions.report_background_exception(err, "Orca camera")
+
+    def _live_stall_timeout_s(self) -> float:
+        return stall_timeout_s(self.last_known_exposure_ms)
+
+    def snap(self, timeout: float | None = None) -> dict[str, np.ndarray]:
+        """Grab one Orca frame; the default wait grows with the exposure."""
+        if timeout is None:
+            timeout = stall_timeout_s(self.last_known_exposure_ms)
+        return super().snap(timeout)
 
     # ----------------------------------------------- not the OPM release/reload
 
@@ -344,26 +410,41 @@ def resolve_epi_light(mmc: CMMCorePlus) -> EpiLight:
     return EpiLight(label=label, percent=led.percent, name=led.name)
 
 
-def _ready_service(*, allow_live: bool) -> EpiCameraWorkerService:
+def _mda_busy(mmc: CMMCorePlus) -> bool:
+    """``mda_in_progress``, or ``False`` (logged) if that check itself fails."""
+    try:
+        return mda_in_progress(mmc)
+    except Exception:
+        logger.warning("Could not tell whether an MDA is running.", exc_info=True)
+        return False
+
+
+def _ready_service(mmc: CMMCorePlus, *, allow_live: bool) -> EpiCameraWorkerService:
+    """The EPI service if Snap/Live may use it now, else raise ``EpiModeRefusal``.
+
+    Decided before any LED write. The service turns ``MDA`` only at the run's
+    first event, but the runner already runs during ``setup_sequence`` (and
+    again in ``teardown_sequence``), while the service is still ``IDLE``: the
+    runner's phase refuses that window, as main's ``worker_snap_with_lasers`` does.
+    """
     svc = get_epi_service()
     if svc is None:
         raise EpiModeRefusal("The Orca camera service is not running.")
+    if _mda_busy(mmc):
+        raise EpiModeRefusal("Cannot Snap or start Live while an MDA is running.")
     state = svc.state
     ok = state is CameraWorkerServiceState.IDLE or (
         allow_live and state is CameraWorkerServiceState.LIVE
     )
     if not ok:
-        raise EpiModeRefusal(
-            f"The Orca camera is not ready (state={state.name}); try again shortly."
-        )
+        raise EpiModeRefusal(not_ready_message(state))
     return svc
 
 
-def _close_led(mmc: CMMCorePlus, label: str) -> None:
-    try:
-        mmc.setShutterOpen(label, False)
-    except Exception:
-        logger.exception("Could not close LED %s", label)
+def _close_led(mmc: CMMCorePlus, label: str, context: str) -> None:
+    """Close *label* (one retry); a failure is a sticky notice naming the LED."""
+    if not close_led(mmc, label):
+        report_led_not_closed([label], context)
 
 
 #: ``(core, LED label)`` of the LED that Live opened, so stopping Live closes it.
@@ -375,7 +456,7 @@ def close_live_led() -> None:
     global _live_led
     led, _live_led = _live_led, None
     if led is not None:
-        _close_led(*led)
+        _close_led(*led, "EPI Live")
 
 
 def epi_snap(mmc: CMMCorePlus) -> dict[str, np.ndarray]:
@@ -388,7 +469,7 @@ def epi_snap(mmc: CMMCorePlus) -> dict[str, np.ndarray]:
     EpiModeRefusal
         The Orca is not ready, or no LED is selected (no light, no snap).
     """
-    svc = _ready_service(allow_live=True)
+    svc = _ready_service(mmc, allow_live=True)
     if svc.state is CameraWorkerServiceState.LIVE:
         epi_stop_live()
     light = resolve_epi_light(mmc)
@@ -396,7 +477,7 @@ def epi_snap(mmc: CMMCorePlus) -> dict[str, np.ndarray]:
         apply_led(mmc, light.label, light.percent)
         return svc.snap()
     finally:
-        _close_led(mmc, light.label)
+        _close_led(mmc, light.label, "EPI Snap")
 
 
 def epi_start_live(mmc: CMMCorePlus) -> None:
@@ -408,7 +489,7 @@ def epi_start_live(mmc: CMMCorePlus) -> None:
         The Orca is not ready, or no LED is selected.
     """
     global _live_led
-    svc = _ready_service(allow_live=True)
+    svc = _ready_service(mmc, allow_live=True)
     if svc.state is CameraWorkerServiceState.LIVE:
         return
     light = resolve_epi_light(mmc)
@@ -418,7 +499,7 @@ def epi_start_live(mmc: CMMCorePlus) -> None:
         svc.start_live()
     except BaseException:
         _live_led = None
-        _close_led(mmc, light.label)
+        _close_led(mmc, light.label, "EPI Live failed to start")
         raise
 
 

@@ -28,7 +28,7 @@ import logging
 import math
 import re
 import threading
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -55,6 +55,11 @@ from pymmcore_gui._settings import NOMINAL_SLICE_SLOPE_UM_PER_DEG
 from pymmcore_gui.asi_z_stack.common import HardwareConstants
 from pymmcore_gui.asi_z_stack.engine import ASISPIMEngine
 from pymmcore_gui.galvo_calibration import acceptance, storage
+from pymmcore_gui.galvo_calibration.analysis import (
+    FULL_MODE,
+    SINGLE_MOVE_MODE,
+    SINGLE_MOVE_NOTE,
+)
 from pymmcore_gui.galvo_calibration.sequence import (
     FOREIGN_STEP,
     MIN_SLICES,
@@ -78,6 +83,7 @@ if TYPE_CHECKING:
 __all__ = [
     "CLOSE_WAIT_S",
     "DEFAULT_OUT_DIR",
+    "SINGLE_MOVE_LABEL",
     "GalvoCalibrationPanel",
     "compare_sentence",
     "describe_in_use",
@@ -105,6 +111,14 @@ RULER_SCOPE_SENTENCE = (
 )
 
 _DEFAULTS = CalibrationPlan(laser_config="", laser_group="", out_dir=DEFAULT_OUT_DIR)
+#: Default move (um) of the single-move mode.
+_SINGLE_MOVE_DEFAULT_UM = 10.0
+#: Headline of a single-move result, and what it does not measure.
+SINGLE_MOVE_LABEL = "Single-move result (fallback)"
+_SINGLE_MOVE_ABSENT = (
+    "Not checked in this mode (the full mode does): the angle of the scan axis to "
+    "stage X, the orthogonality of the stage axes and the stage scale."
+)
 
 #: What a failed restore step means for the rig, in plain words.
 _RESTORE_FAILED = {
@@ -470,10 +484,26 @@ class GalvoCalibrationPanel(QWidget):
         self.step.setSingleStep(0.05)
         self.step.setSuffix(" um")
         self.step.setValue(_DEFAULTS.nominal_step_um)
+        self.mode_combo = QComboBox()
+        self.mode_combo.addItem("Full (stage X and Y)", FULL_MODE)
+        self.mode_combo.addItem("Single move (stage X only)", SINGLE_MOVE_MODE)
+        self.mode_combo.setToolTip(
+            "Full: moves along stage X and Y, with cross-checks of the stage. "
+            "Single move: the fallback from one move along stage X; it does not "
+            "check the scan axis angle, the stage axes or the stage scale"
+        )
         self.moves = QLineEdit(", ".join(f"{d:g}" for d in _DEFAULTS.move_distances_um))
         self.moves.setToolTip(
             "Stage moves in um, comma-separated; each is made +/- along stage X "
             "and stage Y"
+        )
+        self.single_move = QDoubleSpinBox()
+        self.single_move.setRange(0.0, 1000.0)
+        self.single_move.setDecimals(3)
+        self.single_move.setSingleStep(1.0)
+        self.single_move.setValue(_SINGLE_MOVE_DEFAULT_UM)
+        self.single_move.setToolTip(
+            "One stage move in um, along stage X (the scan axis of this rig)"
         )
         self.settle = QDoubleSpinBox()
         self.settle.setRange(0.0, 60.0)
@@ -499,7 +529,9 @@ class GalvoCalibrationPanel(QWidget):
         form.addRow("Exposure", self.exposure)
         form.addRow("Planes", self.planes)
         form.addRow("Nominal step", self.step)
+        form.addRow("Mode", self.mode_combo)
         form.addRow("Moves (um)", self.moves)
+        form.addRow("Move along stage X (um)", self.single_move)
         form.addRow("Settle time", self.settle)
         form.addRow("Sample", self.sample)
         form.addRow("Output folder", out_row)
@@ -553,9 +585,10 @@ class GalvoCalibrationPanel(QWidget):
         layout.addWidget(self.status_label)
         layout.addWidget(self.params)
         layout.addLayout(run_row)
+        # right under the buttons: a refused Start must be seen where it was pressed
+        layout.addWidget(self.problems)
         layout.addWidget(self.progress)
         layout.addWidget(self.progress_msg)
-        layout.addWidget(self.problems)
         layout.addWidget(self.result_box)
         layout.addStretch(1)
 
@@ -570,6 +603,10 @@ class GalvoCalibrationPanel(QWidget):
         self.planes.valueChanged.connect(self._update_derived)
         self.step.valueChanged.connect(self._update_derived)
         self.moves.textChanged.connect(self._update_derived)
+        self.single_move.valueChanged.connect(self._update_derived)
+        self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        self._form = form
+        self._show_mode_rows()
 
         events = getattr(self._mmc, "events", None)
         if events is not None:
@@ -669,10 +706,44 @@ class GalvoCalibrationPanel(QWidget):
         except Exception:
             return False
 
+    @property
+    def mode(self) -> str:
+        """The selected mode, ``"full"`` or ``"single_move"``."""
+        data = self.mode_combo.currentData()
+        return data if data in (FULL_MODE, SINGLE_MOVE_MODE) else FULL_MODE
+
+    def _on_mode_changed(self, *_: Any) -> None:
+        self._show_mode_rows()
+        self._update_derived()
+
+    def _show_mode_rows(self) -> None:
+        """Show the Moves row in the full mode, the single distance row otherwise."""
+        single = self.mode == SINGLE_MOVE_MODE
+        for widget, visible in ((self.moves, not single), (self.single_move, single)):
+            # the label and the field: whole row (setRowVisible needs Qt 6.4)
+            label = self._form.labelForField(widget)
+            if label is not None:
+                label.setVisible(visible)
+            widget.setVisible(visible)
+
     def _update_derived(self, *_: Any) -> None:
         planes = self.planes.value()
         step = self.step.value()
         scan = (planes - 1) * step
+        if self.mode == SINGLE_MOVE_MODE:
+            plan = replace(
+                _DEFAULTS,
+                num_slices=planes,
+                nominal_step_um=step,
+                move_distances_um=(self.single_move.value(),),
+                mode=SINGLE_MOVE_MODE,
+            )
+            text = (
+                f"Scan length {scan:g} um at the nominal step; 3 volumes planned "
+                "(reference, one move along stage X, return)."
+            )
+            self.derived.setText("\n".join([text, *plan.notes()]))
+            return
         try:
             moves = parse_distances(self.moves.text())
         except ValueError as e:
@@ -712,10 +783,15 @@ class GalvoCalibrationPanel(QWidget):
     def build_plan(self) -> tuple[CalibrationPlan | None, list[str]]:
         """The plan of the current parameters and the problems found in it."""
         problems: list[str] = []
-        try:
-            moves = parse_distances(self.moves.text())
-        except ValueError as e:
-            return None, [f"Move distances: {e}."]
+        mode = self.mode
+        if mode == SINGLE_MOVE_MODE:
+            # 0 is passed on: plan.validate() refuses it, with its own message
+            moves: tuple[float, ...] = (float(self.single_move.value()),)
+        else:
+            try:
+                moves = parse_distances(self.moves.text())
+            except ValueError as e:
+                return None, [f"Move distances: {e}."]
         sample = self.sample.text().strip()
         if not sample:
             problems.append("Describe the sample (it is stored with the calibration).")
@@ -732,6 +808,7 @@ class GalvoCalibrationPanel(QWidget):
             move_distances_um=moves,
             settle_s=self.settle.value(),
             sample=sample,
+            mode=mode,
         )
         return plan, problems
 
@@ -750,9 +827,12 @@ class GalvoCalibrationPanel(QWidget):
         if plan is not None:
             problems += [p for p in check_ready(self._mmc, plan) if p not in problems]
         if problems or plan is None:
+            logger.warning("Galvo calibration not started: %s", "; ".join(problems))
             self.problems.setText(
                 "Not started:\n" + "\n".join(f"- {p}" for p in problems)
             )
+            # also where the run's own messages go, so it is seen in either place
+            self.progress_msg.setText(f"Not started: {problems[0]}")
             return False
         relay = _Relay()
 
@@ -889,6 +969,10 @@ class GalvoCalibrationPanel(QWidget):
         bad = [s for s in (shown.restore or []) if not s.ok]
         for s in bad:
             lines.append(_check_rig_line(s))
+        single = shown.fit is not None and shown.fit.mode == SINGLE_MOVE_MODE
+        if single:
+            lines.append(f"<b>{e(SINGLE_MOVE_LABEL)}</b>")
+            lines.append(e(_SINGLE_MOVE_ABSENT))
         if shown.origin == "folder":
             stored = f" (the run itself ended as '{e(shown.stored_status)}')"
             lines.append(
@@ -909,6 +993,9 @@ class GalvoCalibrationPanel(QWidget):
         warnings = list(shown.warnings)
         if fit is not None:
             warnings += [w for w in fit.warnings if w not in warnings]
+        if single:
+            # said by the label above, in fewer words
+            warnings = [w for w in warnings if w != SINGLE_MOVE_NOTE]
         for w in warnings:
             lines.append(f"Warning: {e(w)}")
         for m in shown.missing:
@@ -953,12 +1040,26 @@ class GalvoCalibrationPanel(QWidget):
             )
         except Exception as ex:
             compare = f"Could not compare with the slope in use ({ex})."
-        return [
+        slope_lines = [
             f"<b>Slope: {_num(fit.slope_um_per_deg, '.3f')} +/- "
             f"{_num(fit.slope_se_um_per_deg, '.3f')} um/deg</b> (stage ruler)",
             f"Step: {_num(fit.step_um, '.5f')} +/- {_num(fit.step_se_um, '.5f')} um "
             f"per plane, {_num(100 * fit.ratio_to_nominal, '.2f')} % of the nominal "
             f"{fit.nominal_step_um:g} um",
+        ]
+        if fit.mode == SINGLE_MOVE_MODE:
+            # no rulers cross-check, no angles, no fit residual: only what was measured
+            return [
+                *slope_lines,
+                f"Stage tilt {_num(fit.stage_tilt_deg, '.2f')} deg",
+                *self._tilt_sign_lines(fit),
+                f"Volumes {fit.n_volumes} (recorded {shown.n_volumes}){e(beads)}",
+                f"Return to the start disagrees by {e(repeat_text)}",
+                f"Camera: {e(cam)}",
+                e(compare),
+            ]
+        return [
+            *slope_lines,
             f"Pixel ruler: slope {_num(fit.slope_um_per_deg_pixel_ref, '.3f')} +/- "
             f"{_num(fit.slope_se_um_per_deg_pixel_ref, '.3f')} um/deg, step "
             f"{_num(fit.step_um_pixel_ref, '.5f')} um; measured pixel "
@@ -1019,10 +1120,17 @@ class GalvoCalibrationPanel(QWidget):
             if when is not None
             else "unknown (the time of the click is recorded)"
         )
+        fallback = (
+            f"{SINGLE_MOVE_LABEL}: one stage move; the scan axis angle, the stage "
+            "axes and the stage scale were not checked.\n"
+            if fit.mode == SINGLE_MOVE_MODE
+            else ""
+        )
         text = (
             f"Now in use: {describe_in_use(status)}\n"
             f"New: {fit.slope_um_per_deg:.3f} +/- {fit.slope_se_um_per_deg:.3f} "
             "um/deg (stage ruler)\n"
+            f"{fallback}"
             f"Measured at: {measured}\n"
             f"Sample: '{shown.sample}'\n"
             f"Run folder: {shown.run_dir}\n\n"

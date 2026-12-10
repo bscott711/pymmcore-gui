@@ -36,7 +36,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from pymmcore_gui.galvo_calibration.analysis import (
+    CALIBRATION_MODES,
     DESCENDING_SWEEP_NOTE,
+    FULL_MODE,
+    SINGLE_MOVE_MODE,
     CalibrationError,
     CalibrationFit,
     Geometry,
@@ -44,6 +47,7 @@ from pymmcore_gui.galvo_calibration.analysis import (
     estimate_shift,
     find_beads,
     fit_calibration,
+    fit_single_move,
     geometry_for_sweep,
     strict_json,
     sweep_is_descending,
@@ -56,6 +60,8 @@ if TYPE_CHECKING:
 __all__ = [
     "ACCEPTED_FILE",
     "FORMAT_VERSION",
+    "MIN_VOLUMES",
+    "MIN_VOLUMES_SINGLE_MOVE",
     "RESULT_FILE",
     "RUN_FILE",
     "RUN_FORMAT",
@@ -93,6 +99,8 @@ logger = logging.getLogger(__name__)
 
 #: Fewest volumes a fit can use (reference and two moves).
 MIN_VOLUMES = 3
+#: Fewest volumes of a single-move fit (the reference and the moved volume).
+MIN_VOLUMES_SINGLE_MOVE = 2
 
 
 class RunFolderError(ValueError):
@@ -341,6 +349,7 @@ def analyze_projections(
     camera: str | None = None,
     geometry: Geometry | None = None,
     galvo_record: Mapping[str, Any] | None = None,
+    mode: str = FULL_MODE,
 ) -> AnalysisOutcome:
     """Fit every camera and choose one.
 
@@ -349,7 +358,10 @@ def analyze_projections(
     (its read back is then skipped for that camera). Per camera, every later
     volume is measured against the reference with
     :func:`~.analysis.estimate_shift` and the read-back positions and shifts are
-    fitted with :func:`~.analysis.fit_calibration`.
+    fitted with :func:`~.analysis.fit_calibration` (``mode`` ``"full"``, at least
+    :data:`MIN_VOLUMES` volumes) or :func:`~.analysis.fit_single_move` (``mode``
+    ``"single_move"``, at least :data:`MIN_VOLUMES_SINGLE_MOVE`); any other mode is
+    an error of the outcome.
 
     ``camera`` forces the choice; otherwise the camera whose reference
     projection holds the most beads among those whose fit succeeded is chosen.
@@ -373,6 +385,12 @@ def analyze_projections(
     out = AnalysisOutcome(
         deg_per_plane=float(deg_per_plane), nominal_step_um=float(nominal_step_um)
     )
+    if mode not in CALIBRATION_MODES:
+        out.error = (
+            f"Unknown calibration mode {mode!r} (expected "
+            f"{', '.join(CALIBRATION_MODES)})."
+        )
+        return out
     if not (math.isfinite(deg_per_plane) and deg_per_plane > 0):
         out.error = f"The galvo step in degrees ({deg_per_plane!r}) is not usable."
         return out
@@ -385,6 +403,7 @@ def analyze_projections(
                 deg_per_plane=deg_per_plane,
                 nominal_step_um=nominal_step_um,
                 geometry=geom,
+                mode=mode,
             )
             if descending:
                 fit = dataclasses.replace(
@@ -430,6 +449,7 @@ def _fit_camera(
     deg_per_plane: float,
     nominal_step_um: float,
     geometry: Geometry,
+    mode: str = FULL_MODE,
 ) -> tuple[CalibrationFit, list[int]]:
     """The fit of one camera and the beads matched in each later volume."""
     if not vols or vols[0] is None:
@@ -440,9 +460,11 @@ def _fit_camera(
         )
     ref = vols[0]
     used = [i for i, v in enumerate(vols) if v is not None]
-    if len(used) < MIN_VOLUMES:
+    single = mode == SINGLE_MOVE_MODE
+    need = MIN_VOLUMES_SINGLE_MOVE if single else MIN_VOLUMES
+    if len(used) < need:
         raise CalibrationError(
-            f"only {len(used)} volumes with data (need at least {MIN_VOLUMES})"
+            f"only {len(used)} volumes with data (need at least {need})"
         )
     shifts = []
     for i in used[1:]:
@@ -453,13 +475,22 @@ def _fit_camera(
         except CalibrationError as e:
             raise CalibrationError(f"volume {i}: {e}") from e
     positions = [readbacks_um[i] for i in used]
-    fit = fit_calibration(
-        positions,
-        shifts,
-        deg_per_plane=deg_per_plane,
-        nominal_step_um=nominal_step_um,
-        geometry=geometry,
-    )
+    if single:
+        fit = fit_single_move(
+            positions,
+            shifts,
+            deg_per_plane=deg_per_plane,
+            nominal_step_um=nominal_step_um,
+            geometry=geometry,
+        )
+    else:
+        fit = fit_calibration(
+            positions,
+            shifts,
+            deg_per_plane=deg_per_plane,
+            nominal_step_um=nominal_step_um,
+            geometry=geometry,
+        )
     return fit, [int(s.n_beads) for s in shifts]
 
 
@@ -608,11 +639,12 @@ def analyze_run_folder(
     """Recompute the calibration of a run folder from its files alone.
 
     Uses only the stored projections, the read-back stage positions and the
-    galvo record in ``run.json`` (nothing from the rig or the settings). Works
-    on an incomplete folder with at least three volumes and lists what is
-    missing. Never raises for bad data: problems are in ``error`` / ``missing``.
-    ``camera`` forces the camera (default: the one with the most reference
-    beads among those that fit).
+    galvo record in ``run.json`` (nothing from the rig or the settings). The fit
+    follows the ``mode`` of the stored plan (a plan without one is the full mode).
+    Works on an incomplete folder with at least three volumes (two for the
+    single-move mode) and lists what is missing. Never raises for bad data:
+    problems are in ``error`` / ``missing``. ``camera`` forces the camera
+    (default: the one with the most reference beads among those that fit).
     """
     run_dir = Path(path)
     if run_dir.name == RUN_FILE:
@@ -639,10 +671,12 @@ def analyze_run_folder(
     except CalibrationError as e:
         out.error = f"The galvo step in degrees is unknown: {e}."
         return out
-    if len(stored.volumes) < MIN_VOLUMES:
+    mode = plan.get("mode", FULL_MODE)  # a run written before the mode existed: full
+    need = MIN_VOLUMES_SINGLE_MOVE if mode == SINGLE_MOVE_MODE else MIN_VOLUMES
+    if len(stored.volumes) < need:
         out.error = (
             f"Only {len(stored.volumes)} volume(s) recorded; at least "
-            f"{MIN_VOLUMES} are needed."
+            f"{need} are needed."
         )
         return out
 
@@ -671,6 +705,7 @@ def analyze_run_folder(
         camera=camera,
         geometry=geometry,
         galvo_record=stored.galvo_record,
+        mode=mode,
     )
     out.per_camera = outcome.per_camera
     out.camera = outcome.camera
