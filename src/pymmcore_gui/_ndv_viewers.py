@@ -77,7 +77,7 @@ class _LabeledArrayWrapper(ndv.DataWrapper):
         if array is None:  # pragma: no cover -- only constructed after frameReady
             raise ValueError("NumpyDisplayStore has no data yet")
         self._dims_ = handler.dims
-        self._handler = handler
+        self._handler: NumpyDisplayStore | None = handler
         # last-reported "t" bound, so dims_changed is only emitted when the
         # valid range has actually changed (avoids redundant slider rebuilds).
         self._last_t_bound = 0
@@ -94,9 +94,26 @@ class _LabeledArrayWrapper(ndv.DataWrapper):
     def dims(self) -> tuple[str, ...]:
         return self._dims_
 
+    def release(self) -> None:
+        """Drop the display store and its array so this wrapper no longer pins them.
+
+        Called when the viewer's tab is closed. ndv may still reach the wrapper
+        afterwards: a data read already running on its worker thread, or its queued
+        main-thread response (Future -> ArrayViewer -> wrapper), which can stay
+        alive for as long as the read takes. Without this they keep the run's whole
+        in-RAM store alive; afterwards they only see an empty array. Safe to call
+        twice.
+        """
+        self._handler = None
+        self._data = np.empty((0,) * len(self._dims_), dtype=np.uint8)
+        with suppress(Exception):
+            self.clear_cache()
+
     @property
     def coords(self) -> Mapping[Hashable, Sequence]:
-        array = self._handler.array
+        if (handler := self._handler) is None:  # released: the tab was closed
+            return {label: range(0) for label in self._dims_}
+        array = handler.array
         assert array is not None  # guaranteed by __init__ / handler lifecycle
         coords: dict[Hashable, Sequence] = {
             label: range(size)
@@ -105,21 +122,25 @@ class _LabeledArrayWrapper(ndv.DataWrapper):
         if "t" in coords:
             # collected-data bound, not the (possibly much larger) declared
             # domain -- always 0-based since t is never renumbered.
-            coords["t"] = range(self._handler.max_t_seen + 1)
+            coords["t"] = range(handler.max_t_seen + 1)
         return coords
 
     def isel(self, index: Mapping[int, int | slice]) -> np.ndarray:
+        # Take one local reference: release() may run on the main thread while this
+        # read is on ndv's worker thread, so don't re-read self._handler below.
+        if (handler := self._handler) is None:  # released: the tab was closed
+            return np.empty((0,) * len(self._dims_), dtype=np.uint8)
         by_label = {
             self._dims_[k]: index.get(k, slice(None)) for k in range(len(self._dims_))
         }
         t_val = by_label.get("t")
         if isinstance(t_val, slice):
             t_val = t_val.start
-        evicted = t_val is not None and self._handler.is_evicted(t_val)
+        evicted = t_val is not None and handler.is_evicted(t_val)
 
-        storage = self._handler.to_storage_index(by_label)
+        storage = handler.to_storage_index(by_label)
         idx = tuple(storage[label] for label in self._dims_)
-        array = self._handler.array
+        array = handler.array
         assert array is not None
         result = self._asarray(array[idx])
         # An evicted t still maps to a *resident* storage slot (whatever
@@ -131,11 +152,15 @@ class _LabeledArrayWrapper(ndv.DataWrapper):
         if evicted:
             return np.zeros_like(result)
         if isinstance(t_val, int):
-            return self._blank_unwritten(result, by_label, t_val)
+            return self._blank_unwritten(handler, result, by_label, t_val)
         return result
 
     def _blank_unwritten(
-        self, result: np.ndarray, by_label: Mapping[str, int | slice], t: int
+        self,
+        handler: NumpyDisplayStore,
+        result: np.ndarray,
+        by_label: Mapping[str, int | slice],
+        t: int,
     ) -> np.ndarray:
         """Zero any not-yet-written (c, z) planes of the filling volume in *result*.
 
@@ -147,7 +172,7 @@ class _LabeledArrayWrapper(ndv.DataWrapper):
         if not isinstance(p, int):
             return result
         kept = [label for label in self._dims_ if isinstance(by_label[label], slice)]
-        shape = dict(zip(self._dims_, self._handler.array.shape, strict=False))  # type: ignore[union-attr]
+        shape = dict(zip(self._dims_, handler.array.shape, strict=False))  # type: ignore[union-attr]
 
         def _planes(label: str) -> list[tuple[int, int | None]]:
             # [(logical value, axis position in result or None if pinned)]
@@ -160,7 +185,7 @@ class _LabeledArrayWrapper(ndv.DataWrapper):
         out = result
         for c, c_pos in _planes("c"):
             for z, z_pos in _planes("z"):
-                if not self._handler.is_unwritten(t, p, c, z):
+                if not handler.is_unwritten(t, p, c, z):
                     continue
                 if out is result:
                     out = np.array(result, copy=True)
@@ -174,7 +199,9 @@ class _LabeledArrayWrapper(ndv.DataWrapper):
 
     def notify_frame_written(self) -> None:
         """Re-check whether the collected-data bounds changed; called after writes."""
-        new_t_bound = self._handler.max_t_seen + 1
+        if (handler := self._handler) is None:  # released: the tab was closed
+            return
+        new_t_bound = handler.max_t_seen + 1
         if new_t_bound != self._last_t_bound:
             self._last_t_bound = new_t_bound
             self.dims_changed.emit()
@@ -715,6 +742,13 @@ class NDVViewersManager(QObject):
         if cancel is not None:
             with suppress(Exception):
                 cancel()
+        # A read already running on ndv's worker thread cannot be cancelled, and it
+        # (then its queued main-thread response) holds the wrapper, hence the store
+        # and its RAM, for as long as the read takes. Cut the wrapper's link to the
+        # store so that never pins it, whatever the machine's speed.
+        wrapper = getattr(viewer, "data_wrapper", None)
+        if isinstance(wrapper, _LabeledArrayWrapper):
+            wrapper.release()
         self._pending_viewer_updates.pop(viewer, None)
         self._locked_axes.pop(viewer, None)
         listener = self._lock_listeners.pop(viewer, None)
