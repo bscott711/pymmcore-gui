@@ -194,6 +194,17 @@ class CrispWidget(QWidget):
         self._layout.addWidget(inner)
         self._inner = inner
 
+    def shutdown_spot_lock(self) -> None:
+        """Stop the spot-lock panel(s) now, while the devices are still loaded.
+
+        The main window calls this on close, before the core unloads its devices:
+        the lock's reader thread moves the piezo and its stop path writes the
+        joystick / LED back, both of which fail on an unloaded device.  Safe to
+        call more than once (the panel's later ``aboutToQuit`` shutdown is a no-op).
+        """
+        if self._inner is not None:
+            self._shutdown_spot_panels(self._inner)
+
     @staticmethod
     def _shutdown_spot_panels(inner: QWidget) -> None:
         """Stop the spot-lock panel inside *inner* (its worker holds the camera)."""

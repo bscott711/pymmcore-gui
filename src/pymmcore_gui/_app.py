@@ -235,6 +235,14 @@ def create_mmgui(
 
     app.aboutToQuit.connect(lambda: _shutdown_on_quit(win))
 
+    # Closing the main window ends the app. Qt's automatic quit-on-last-window-closed
+    # is skipped if another visible primary window exists at that moment, and is never
+    # re-evaluated if that window is later hidden (rather than closed), leaving
+    # app.exec() running forever with every window hidden. Quit explicitly instead;
+    # aboutToQuit then runs _shutdown_on_quit, WorkerBase.await_workers and
+    # rendercanvas' canvas teardown. Deferred so the close has fully completed first.
+    win.closed.connect(lambda: QTimer.singleShot(0, app.quit))
+
     # Optional auto-close delay for test_bundle.py
     if quit_s := os.environ.get("PYMMGUI_TEST_QUIT_AFTER"):
         QTimer.singleShot(int(float(quit_s) * 1000), win.close)

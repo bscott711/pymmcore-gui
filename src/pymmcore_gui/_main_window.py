@@ -240,6 +240,11 @@ class MicroManagerGUI(QMainWindow):
     # safe to interact with; see _on_system_config_loaded.
     bufferReady = pyqtSignal()
 
+    # Emitted once the window has accepted a close and finished shutting down (not
+    # when the user cancels the running-MDA prompt). The window never quits the app
+    # itself, since it can be embedded; create_mmgui, which owns the app, listens.
+    closed = pyqtSignal()
+
     # Toolbars are a mapping of strings to either a list of ActionKeys or a callable
     # that takes a CMMCorePlus instance and QMainWindow and returns a QToolBar.
     TOOLBARS: Mapping[str, ToolDictValue] = {
@@ -864,13 +869,30 @@ class MicroManagerGUI(QMainWindow):
         except Exception:
             logger.exception("Error shutting down Argus stream on close")
         self._argus_tunnel.stop()
+        self._stop_spot_locks()
         try:
             shutdown_mmcore(
                 self._mmc, camera_worker_service=self._camera_worker_service
             )
         except Exception:
             logger.exception("Error during mmcore shutdown on close")
-        return super().closeEvent(a0)
+        super().closeEvent(a0)
+        self.closed.emit()
+
+    def _stop_spot_locks(self) -> None:
+        """Stop the CRISPy spot-focus lock(s) before the devices are unloaded.
+
+        Otherwise the lock's reader thread keeps moving the piezo through
+        ``unloadAllDevices`` and its stop path writes to unloaded devices.
+        """
+        from pymmcore_gui.widgets._crisp_widget import CrispWidget
+
+        for widget in list(self._action_widgets.values()):
+            if isinstance(widget, CrispWidget):
+                try:
+                    widget.shutdown_spot_lock()
+                except Exception:
+                    logger.exception("Error stopping spot lock on close")
 
     def _on_argus_state_changed(self, state: str, detail: str) -> None:
         stream_state = StreamState(state)
