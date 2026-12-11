@@ -25,6 +25,9 @@ from cmap import Colormap
 
 from pymmcore_gui._qt.QtCore import QObject, QSize
 from pymmcore_gui._qt.QtWidgets import QVBoxLayout, QWidget
+from pymmcore_gui.widgets.image_preview._canvas_lifecycle import (
+    close_canvas_when_destroyed,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -150,6 +153,7 @@ class OverlayCanvas(QWidget):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._canvas)
+        close_canvas_when_destroyed(self._canvas)
 
         if isinstance(parent, QObject):
             parent.destroyed.connect(self._detach_pick_handler)

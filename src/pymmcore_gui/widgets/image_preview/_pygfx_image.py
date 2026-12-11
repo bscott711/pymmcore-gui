@@ -10,6 +10,7 @@ from cmap import Colormap
 from pymmcore_gui._qt.QtCore import QObject, QSize
 from pymmcore_gui._qt.QtWidgets import QVBoxLayout, QWidget
 
+from ._canvas_lifecycle import close_canvas_when_destroyed
 from ._pixel_readout import PixelReadoutLabel, pixel_from_world
 from ._preview_base import ImagePreviewBase
 
@@ -131,6 +132,7 @@ class PygfxImagePreview(ImagePreviewBase):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self._canvas, 1)
+        close_canvas_when_destroyed(self._canvas)
 
         self._readout: PixelReadoutLabel | None = None
         if show_pixel_readout:
