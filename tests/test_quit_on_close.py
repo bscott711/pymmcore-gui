@@ -24,6 +24,9 @@ from pathlib import Path
 
 import pytest
 
+# Each scenario builds the main window, whose pygfx camera previews need a wgpu device.
+pytestmark = pytest.mark.requires_gpu
+
 SCENARIOS = Path(__file__).with_name("_quit_scenarios.py")
 CHILD_TIMEOUT_S = 240
 

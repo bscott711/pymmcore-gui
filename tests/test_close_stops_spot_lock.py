@@ -9,16 +9,20 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+import pytest
+
 from pymmcore_gui import _app
 from pymmcore_gui.actions.widget_actions import WidgetAction
 from pymmcore_gui.widgets._crisp_widget import CrispWidget
 
 if TYPE_CHECKING:
-    import pytest
     from pymmcore_plus import CMMCorePlus
     from pytestqt.qtbot import QtBot
 
     from pymmcore_gui._main_window import MicroManagerGUI
+
+# The main window builds pygfx camera previews, which need a wgpu device.
+pytestmark = pytest.mark.requires_gpu
 
 
 def _make_window(mmcore: CMMCorePlus) -> MicroManagerGUI:
