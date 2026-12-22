@@ -4,5 +4,5 @@
 # public. peach-pit-plugin (private) is not installed in CI: the `plugins` extra is
 # optional, and `uv sync --frozen` without it does not need the directory.
 CRISPy bscott711/CRISPy a10532594bcc008aadb3c254f6d50defdf83b088  # feat/piezo-led-joystick-on-ui-polish
-ndv bscott711/ndv 23e24e5733956e8b16aaafb175b99017b716ccbb  # main
+ndv bscott711/ndv 599aff72294b6fec254cf29ad9a9cd817f72e0cd  # main
 pymmcore-widgets bscott711/pymmcore-widgets 6c95e6c639c29ff237f5b6c00f82721dd10bd9b1  # feat/stage-set-origin
